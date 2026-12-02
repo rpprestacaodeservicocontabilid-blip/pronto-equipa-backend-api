@@ -22,3 +22,15 @@ A consulta combina o cadastro da empresa com as entradas específicas do RENT. N
 Para rever, envie o `fingerprint` da consulta e `confirmations` com `companyInInefop`, `centers`, `workers` e `attachments` a `true`. Uma mudança no conteúdo a rever invalida a confirmação anterior. Confirme os códigos nas listas do INEFOP. A aplicação mantém os códigos como texto e os nomes do cadastro como referência. [Campos do guia técnico do INEFOP](https://inefop.gov.ao/quick-guides/Submit_Map_Rent_API.pdf#page=10)
 
 O PDF e o Excel estão disponíveis durante a preparação. O pacote JSON usa o formato interno `PRONTOEQUIPAS_RENT_PREPARATION` e exige uma revisão actual, período concluído e ausência de pendências. Para declarar entrega, envie juntos `delivery.date` e `delivery.reference`, entre o fim do período e a data actual, sobre a versão revista. A declaração fixa os dados revistos para consulta e o estado `DELIVERY_DECLARED` representa o registo feito pelo utilizador. O pacote e os mapas servem de apoio à entrega no INEFOP.
+
+## Guia e ficheiros de apoio
+
+O Guia RENT mostra o formulário do portal em quatro etapas. Confirme a empresa e o centro de emprego, os centros físicos de trabalho, os trabalhadores e os documentos, e reveja o mapa antes da submissão. Para o regime anual regular, a competência 2026 abrange 1 de Abril de 2025 a 31 de Março de 2026. Os ficheiros de apoio da API são gerados a partir da preparação guardada. [Guia de utilização do INEFOP](https://inefop.gov.ao/quick-guides/Submit_RENT.pdf)
+
+| Ficheiro gerado | Uso |
+| --- | --- |
+| `rent-AAAA.xlsx` | Conferir e transcrever os dados das folhas Empresa, Centros, Trabalhadores e Anexos e resolver os itens da folha Pendências. |
+| `rent-AAAA.pdf` | Consultar o período, os centros, os trabalhadores, as remunerações e as pendências num mapa interno. |
+| `rent-AAAA.json` | Consultar a versão revista do pacote interno, com os dados da preparação e as referências aos anexos privados. |
+
+No portal, o operador selecciona primeira submissão ou actualização, conclui a submissão e acompanha o pagamento e a análise pelo INEFOP. O certificado é disponibilizado no portal após a aprovação. No sistema, `DELIVERY_DECLARED` regista a data e a referência informadas pelo utilizador. [Submissão, acompanhamento e certificado](https://inefop.gov.ao/quick-guides/Submit_RENT.pdf#page=13)
