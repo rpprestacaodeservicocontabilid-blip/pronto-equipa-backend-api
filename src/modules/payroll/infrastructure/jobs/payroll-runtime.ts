@@ -10,7 +10,9 @@ import { RedisManager } from '../../../../infra/redis';
 import { logger } from '../../../../config/logger';
 import {
   settlePayrollLoanDeductions,
+  assertPayrollLoanDeductionsCurrent,
   reservePayrollLoanDeductions,
+  settlePayrollLoansInTransaction,
 } from '../adapters/payroll-loans.adapter';
 import { CompanyModel } from '../../../tenancy/infrastructure/persistence/models/company.model';
 import { SequelizeMembershipReader } from '../../../tenancy/infrastructure/persistence/readers/sequelize-membership.reader';
@@ -20,12 +22,17 @@ import {
   PayrollExport,
   PayrollBatch,
 } from '../persistence/models/payroll-workflow.models';
-import { PayrollOutboxModel } from '../persistence/models/payroll.models';
+import { PayrollOutboxModel, PayrollRunModel } from '../persistence/models/payroll.models';
+import { SequelizePayrollClosingControls } from '../adapters/payroll-closing-controls.adapter';
+import { SequelizePayrollDocuments } from '../adapters/sequelize-payroll-documents';
+import { SequelizeLoansRepository } from '../../../loans/infrastructure/persistence/repositories/sequelize-loans.repository';
 import {
   HttpPayrollLegalRules,
   SequelizePayrollSourceReader,
 } from '../adapters/payroll-integrations.adapter';
+import { SequelizeLegalRulesRepository } from '../../../legal-rules/infrastructure/persistence/sequelize-legal-rules.repository';
 import { PayrollCalculatorAdapter } from '../../../payroll-engine/infrastructure/adapters/payroll-calculator.adapter';
+import { createAuditAppendPort } from '../../../audit/audit.module';
 
 const payrollTaskSchema = z.object({
   companyId: z.coerce.number().int().positive(),
@@ -34,8 +41,9 @@ const payrollTaskSchema = z.object({
 
 export const defaultPayrollService = () =>
   new PayrollWorkflowService(
-    new SequelizePayrollSourceReader(new HttpPayrollLegalRules()),
-    new PayrollCalculatorAdapter(),
+    new SequelizePayrollSourceReader(process.env.PAYROLL_LEGAL_RULES_URL?.trim()
+      ? new HttpPayrollLegalRules() : new SequelizeLegalRulesRepository(), true),
+    new PayrollCalculatorAdapter(undefined, undefined, true),
     new SequelizePayrollPersistence(),
     {
       reserve: (companyId, runId, snapshot, result, context, simulation) =>
@@ -47,8 +55,17 @@ export const defaultPayrollService = () =>
           resolveRecordTransaction(context)!,
           simulation,
         ),
+      settle: (companyId, runId, actor, snapshot, result, context) =>
+        settlePayrollLoansInTransaction(companyId, runId, actor, snapshot, result, resolveRecordTransaction(context)!),
+      assertCurrent: (companyId, runId, snapshot, result, context) =>
+        assertPayrollLoanDeductionsCurrent(companyId, runId, snapshot, result, resolveRecordTransaction(context)!),
+      reverseClosing: (companyId, runId, actor, reason, lines, context) =>
+        new SequelizeLoansRepository().reversePayrollClosing(companyId, runId, actor, reason, lines, resolveRecordTransaction(context)!),
     },
     { pdf: payrollPdf, xlsx: payrollXlsx },
+    new SequelizePayrollClosingControls(),
+    new SequelizePayrollDocuments(),
+    createAuditAppendPort(),
   );
 
 export class PayrollRuntime {
@@ -242,7 +259,8 @@ export class PayrollRuntime {
             actorUserId: number;
             results: Array<Record<string, unknown>>;
           };
-          await settlePayrollLoanDeductions(
+          const run = await PayrollRunModel.findOne({ where: { companyId, id: event.get('aggregateId') }, transaction });
+          if (run?.status === 'CLOSED') await settlePayrollLoanDeductions(
             companyId,
             String(event.get('aggregateId')),
             payload.actorUserId,

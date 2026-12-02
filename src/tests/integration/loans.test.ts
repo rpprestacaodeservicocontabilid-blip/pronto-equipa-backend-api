@@ -1,9 +1,13 @@
 import { randomUUID } from 'crypto';
 import request from 'supertest';
+import { sequelize } from '../../infra/database';
 import { app } from '../../main/app';
 import { AuditLogModel } from '../../modules/audit/infrastructure/persistence/models/audit-log.model';
 import { EmploymentContractModel } from '../../modules/contracts/infrastructure/persistence/models/employment-contract.model';
 import { EmployeeModel } from '../../modules/employees/infrastructure/persistence/models/employee.model';
+import { SequelizeLoansRepository } from '../../modules/loans/infrastructure/persistence/repositories/sequelize-loans.repository';
+import { LoanRepaymentModel } from '../../modules/loans/infrastructure/persistence/models/loan-repayment.model';
+import { PayrollPeriodModel, PayrollRunModel } from '../../modules/payroll/infrastructure/persistence/models/payroll.models';
 import { CompanyMemberModel } from '../../modules/tenancy/infrastructure/persistence/models/company-member.model';
 import { PermissionModel } from '../../modules/user/infrastructure/persistence/models/permission.model';
 import { RoleModel } from '../../modules/user/infrastructure/persistence/models/role.model';
@@ -257,9 +261,15 @@ describe('Loans module', () => {
       .post(`/api/v1/loans/${loanId}/repayments/${repayment.body.data.id}/reverse`)
       .set(...auth(actor))
       .set(...tenant(companyId))
-      .send({ reversalReference: 'BANK-REVERSAL-001' });
+      .send({ reversalReference: 'BANK-REVERSAL-001', reason: 'Confirmação do estorno bancário' });
     expect(reversed.status).toBe(200);
     expect(reversed.body.data.status).toBe('REVERSED');
+    const repeatedReversal = await request(app)
+      .post(`/api/v1/loans/${loanId}/repayments/${repayment.body.data.id}/reverse`)
+      .set(...auth(actor))
+      .set(...tenant(companyId))
+      .send({ reversalReference: 'BANK-REVERSAL-002', reason: 'Segunda tentativa de estorno' });
+    expect(repeatedReversal.status).toBe(409);
 
     const deduction = await request(app)
       .post(`/api/v1/loans/${loanId}/deductions`)
@@ -279,17 +289,59 @@ describe('Loans module', () => {
       .set(...auth(actor))
       .set(...tenant(companyId))
       .send({
-        payrollRunId: 'PAYROLL-001',
+        payrollRunId: randomUUID(),
         confirmedAmount: '100.00',
         idempotencyKey: 'payroll-confirmation-1',
       });
-    expect(confirmedDeduction.status).toBe(200);
+    expect(confirmedDeduction.status).toBe(409);
 
     const afterPayroll = await request(app)
       .get(`/api/v1/loans/${loanId}/balance`)
       .set(...auth(actor))
       .set(...tenant(companyId));
-    expect(afterPayroll.body.data.total).toBe('900.00');
+    expect(afterPayroll.body.data.total).toBe('1000.00');
+
+    const repository = new SequelizeLoansRepository();
+    await expect(repository.setLoanStatus(companyId, actor.userId, loanId, 'CANCEL', 'Pedido de cancelamento'))
+      .rejects.toThrow(/Regularize o desembolso/);
+    const advance = await repository.registerRepayment(companyId, actor.userId, loanId, {
+      amount: '100.00', source: 'PAYROLL', externalReference: 'MANUAL-DECEMBER',
+      idempotencyKey: 'manual-december', payrollMonth: '2026-12',
+    });
+    const collect = (month: string) => sequelize.transaction(transaction =>
+      repository.payrollMovements(companyId, employeeId, month, transaction));
+    expect(await collect('2026-11')).toEqual([]);
+    const captured = await collect('2026-12');
+    expect(captured.map(({ kind, amount }) => ({ kind, amount }))).toEqual([
+      { kind: 'INSTALLMENT', amount: '250.00' }, { kind: 'AD_HOC', amount: '100.00' },
+    ]);
+    expect((await repository.getBalance(companyId, loanId)).total).toBe('900.00');
+
+    const period = await PayrollPeriodModel.create({
+      id: randomUUID(), companyId, startDate: '2026-12-01', endDate: '2026-12-31',
+      paymentDate: '2026-12-31', status: 'OPEN', version: 1, createdBy: actor.userId,
+    });
+    const run = await PayrollRunModel.create({
+      id: randomUUID(), companyId, periodId: period.id, runType: 'REGULAR',
+      executionScope: 'INDIVIDUAL', employeeIds: [employeeId], status: 'APPROVED',
+      version: 1, createdBy: actor.userId, idempotencyKey: 'loans-close-test', requestHash: 'x'.repeat(64),
+      year: 2026, month: 12, sequence: 1,
+    });
+    const closeLoanDeductions = () => sequelize.transaction(transaction =>
+      repository.settlePayrollMovements(companyId, actor.userId, run.id, employeeId, '2026-12', captured, transaction));
+    await repository.setInstallmentStatus(companyId, actor.userId, loanId, captured[0].id,
+      { action: 'SUSPEND', reason: 'Revisão da prestação' });
+    await expect(closeLoanDeductions()).rejects.toThrow(/Revalide/);
+    expect((await LoanRepaymentModel.findByPk(advance.id))?.payrollRunId).toBeNull();
+    expect((await repository.getBalance(companyId, loanId)).total).toBe('900.00');
+    await repository.setInstallmentStatus(companyId, actor.userId, loanId, captured[0].id,
+      { action: 'RESUME', reason: 'Revisão concluída' });
+    await closeLoanDeductions();
+    expect((await LoanRepaymentModel.findByPk(advance.id))?.payrollRunId).toBe(run.id);
+    expect((await repository.getBalance(companyId, loanId)).total).toBe('650.00');
+    expect(await collect('2026-12')).toEqual([]);
+    await expect(repository.reverseRepayment(companyId, actor.userId, loanId, advance.id,
+      'REVERSAL-AFTER-CLOSE', 'Tentativa de estorno avulso')).rejects.toThrow(/fecho/i);
 
     const otherCompanyResponse = await request(app)
       .post('/api/v1/companies')

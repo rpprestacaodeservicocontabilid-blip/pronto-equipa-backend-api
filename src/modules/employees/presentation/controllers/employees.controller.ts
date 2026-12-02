@@ -94,6 +94,7 @@ export class EmployeesController {
         nationality: employee.nationality,
         email: employee.email,
         phone: employee.phone,
+        normalAbsenceDayMinutes: employee.normalAbsenceDayMinutes,
       },
     });
   }
@@ -145,6 +146,7 @@ export class EmployeesController {
         nationality: employee.nationality,
         email: employee.email,
         phone: employee.phone,
+        normalAbsenceDayMinutes: employee.normalAbsenceDayMinutes,
       },
     });
   }
@@ -188,11 +190,15 @@ export class EmployeesController {
     res.status(201).json({ success: true, data: result });
   }
 
-  async history(req: Request, res: Response): Promise<void> {
+  async history(req: Request, res: Response, includeSalary = false): Promise<void> {
     const companyId = this.companyId(res);
     if (!companyId) return;
     const history = await this.getHistory.execute(companyId, req.params.id);
-    res.status(200).json({ success: true, data: history });
+    res.status(200).json({ success: true, data: {
+      ...history,
+      professional: includeSalary ? history.professional
+        : history.professional.map(({ baseSalary: _salary, ...entry }) => entry),
+    } });
   }
 
   async dependents(req: Request, res: Response): Promise<void> {
@@ -345,6 +351,12 @@ export class EmployeesController {
       jobTitle: employee.jobTitle,
       jobCategory: employee.jobCategory,
       status: employee.status,
+      terminationDate: employee.terminationDate,
+      archivedAt: employee.archivedAt,
+      organizationDepartmentId: employee.organizationDepartmentId,
+      jobFunctionId: employee.jobFunctionId,
+      costCenterId: employee.costCenterId,
+      workEstablishmentId: employee.workEstablishmentId,
     };
   }
 

@@ -1,5 +1,7 @@
 services:
   api:
+    healthcheck:
+      start_period: 4m
     volumes:
       - ./:/app:rw
       - api_node_modules:/app/node_modules

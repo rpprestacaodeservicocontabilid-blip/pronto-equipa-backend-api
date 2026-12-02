@@ -32,6 +32,8 @@ export class SequelizeCompanyRepository implements CompanyRepository {
             timezone: data.timezone,
             locale: data.locale,
             settings: data.settings,
+            profile: data.profile,
+            isDemo: data.isDemo,
             createdAt: data.createdAt,
             updatedAt: data.updatedAt,
           })
@@ -50,6 +52,7 @@ export class SequelizeCompanyRepository implements CompanyRepository {
               timezone: data.timezone,
               locale: data.locale,
               settings: data.settings,
+              profile: data.profile,
               updatedAt: data.updatedAt,
             });
 
@@ -67,6 +70,8 @@ export class SequelizeCompanyRepository implements CompanyRepository {
       timezone: model.timezone,
       locale: model.locale,
       settings: model.settings,
+      profile: model.profile,
+      isDemo: model.isDemo,
       createdAt: model.createdAt,
       updatedAt: model.updatedAt,
     });
@@ -87,7 +92,7 @@ export class SequelizeCompanyRepository implements CompanyRepository {
   }
 
   async countByStatus() {
-    const counts = await CompanyModel.count({ group: ['status'] });
+    const counts = await CompanyModel.count({ where: { isDemo: false }, group: ['status'] });
     return {
       ACTIVE: counts.find(row => row.status === 'ACTIVE')?.count ?? 0,
       SUSPENDED: counts.find(row => row.status === 'SUSPENDED')?.count ?? 0,
@@ -174,6 +179,8 @@ export class SequelizeCompanyRepository implements CompanyRepository {
       timezone: model.timezone,
       locale: model.locale,
       settings: model.settings,
+      profile: model.profile,
+      isDemo: model.isDemo,
       createdAt: model.createdAt,
       updatedAt: model.updatedAt,
     });

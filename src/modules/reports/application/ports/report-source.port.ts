@@ -1,6 +1,7 @@
 import { RecordStorePort } from '../../../../shared/application/ports/record-store.port';
 import { ReportDefinition } from '../../domain/report-catalog';
 import { ReportFilters } from '../dto/report-filters';
+import type { workforceIndicators, WorkspacePayroll } from '../../domain/workspace-analytics';
 export interface ReportRecordView {
   id: string;
   companyId: number;
@@ -19,7 +20,13 @@ export interface ReportSourcePort {
     companyId: number,
     filters: ReportFilters,
     includePayroll?: boolean,
-  ): Promise<{ active: number; employees: number; payroll: ReportDataRow[] }>;
+  ): Promise<{ active: number; employees: number; payroll: ReportDataRow[];
+    workforce?: ReturnType<typeof workforceIndicators>;
+    attendance?: { month: string; from: string; to: string; absenceRecords: number; workersOnVacation: number;
+      absencesByStatus: Record<string, number>; vacationRequestsByStatus: Record<string, number> };
+    workspacePayroll?: WorkspacePayroll;
+  }>;
+  companyName?(companyId: number): Promise<string>;
   readSource(
     companyId: number,
     report: ReportDefinition,

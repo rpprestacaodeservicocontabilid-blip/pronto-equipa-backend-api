@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { col, fn, where } from 'sequelize';
+import { col, fn, Op, where } from 'sequelize';
 
 import { sequelize } from '../../../../infra/database/index';
 import { CompanyModel } from '../persistence/models/company.model';
@@ -9,7 +9,7 @@ import { PermissionModel } from '../../../user/infrastructure/persistence/models
 import { RolePermissionModel } from '../../../user/infrastructure/persistence/models/role-permission.model';
 
 const onboardingCompanySchema = z.object({
-  name: z.string().trim().min(1),
+  name: z.string().trim().min(2).max(200),
   taxId: z.string().trim().min(1),
   email: z.string().email().nullish(),
   phone: z.string().nullish(),
@@ -38,10 +38,10 @@ export class OnboardingTenantProvisioning {
       if (existing) return existing.id;
       const duplicate = postgres
         ? await CompanyModel.findOne({
-          where: where(fn('regexp_replace', fn('upper', col('nif')), '[^A-Z0-9]', '', 'g'), taxId),
+            where: { isDemo: false, [Op.and]: [where(fn('regexp_replace', fn('upper', col('nif')), '[^A-Z0-9]', '', 'g'), taxId)] },
           attributes: ['id'], transaction: tx,
         })
-        : (await CompanyModel.findAll({ attributes: ['id', 'nif'], transaction: tx }))
+        : (await CompanyModel.findAll({ attributes: ['id', 'nif'], where: { isDemo: false }, transaction: tx }))
           .some((row) => row.nif && normalizeTaxId(row.nif) === taxId);
       if (duplicate)
         throw Object.assign(new Error('NIF já associado a uma empresa; revisão necessária.'), {

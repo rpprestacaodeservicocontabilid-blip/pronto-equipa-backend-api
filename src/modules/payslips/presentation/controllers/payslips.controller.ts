@@ -65,6 +65,7 @@ export class PayslipsController {
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`);
     res.setHeader('X-Document-SHA256', file.hash);
+    if (file.originalHash) res.setHeader('X-Original-Document-SHA256', file.originalHash);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(file.file);
@@ -76,6 +77,7 @@ export class PayslipsController {
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Content-Disposition', `inline; filename="${file.name}"`);
     res.setHeader('X-Document-SHA256', file.hash);
+    if (file.originalHash) res.setHeader('X-Original-Document-SHA256', file.originalHash);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(file.file);
@@ -265,6 +267,7 @@ export class PayslipsController {
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`);
     res.setHeader('X-Document-SHA256', file.hash);
+    if (file.originalHash) res.setHeader('X-Original-Document-SHA256', file.originalHash);
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.send(file.file);

@@ -149,6 +149,29 @@ describe('Salary structure module', () => {
     });
   });
 
+  it('registers recurring allowances once per rubric and preserves an atomic batch', async () => {
+    const path = `/api/v1/salary-structure/employees/${employeeId}/allowances`;
+    const post = (items: Array<{ code: string; amount: string }>) => request(app).post(path)
+      .set(...auth(actor)).set(...tenant(companyId)).send({ items });
+    expect((await post([{ code: 'BASE_SALARY', amount: '10.00' }])).status).toBe(400);
+    expect((await post([{ code: 'NATAL', amount: '-1' }])).status).toBe(400);
+    expect((await post([{ code: 'NATAL', amount: '1' }, { code: 'CHRISTMAS', amount: '2' }])).status).toBe(409);
+    const registered = await post([{ code: 'Alimentação', amount: '22000.55' }, { code: 'Natal', amount: '150000' }]);
+    expect(registered.status).toBe(201);
+    expect(registered.body.data).toEqual([
+      expect.objectContaining({ code: 'MEAL', amount: '22000.55' }),
+      expect.objectContaining({ code: 'CHRISTMAS', amount: '150000.00' }),
+    ]);
+    expect((await post([{ code: 'TRANSPORT', amount: '2500.00' }, { code: 'FOOD', amount: '5' }])).status).toBe(409);
+    const rows = await request(app).get(path).set(...auth(actor)).set(...tenant(companyId));
+    expect(rows.body.data.map((row: { code: string }) => row.code)).toEqual(['CHRISTMAS', 'MEAL']);
+    const saved = registered.body.data[0];
+    const updated = await request(app).put(`${path}/${saved.id}`).set(...auth(actor)).set(...tenant(companyId))
+      .send({ expectedVersion: 1, active: false, amount: '22000.55' });
+    expect(updated.body.data).toMatchObject({ id: saved.id, active: false, amount: '22000.55', version: 2 });
+    expect((await request(app).get(path).set(...auth(observer)).set(...tenant(companyId))).status).toBe(403);
+  });
+
   it('enforces tenant permissions and records an approved salary structure and snapshot', async () => {
     const denied = await request(app)
       .get('/api/v1/salary-structure/components')

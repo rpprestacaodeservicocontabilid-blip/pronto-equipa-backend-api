@@ -49,6 +49,7 @@ LoanDisbursementModel.init(
   {
     sequelize,
     tableName: 'loan_disbursements',
+    updatedAt: false,
     indexes: [
       {
         unique: true,

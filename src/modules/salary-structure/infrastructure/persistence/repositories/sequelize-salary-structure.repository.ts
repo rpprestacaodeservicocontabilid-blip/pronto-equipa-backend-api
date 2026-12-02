@@ -18,6 +18,8 @@ import {
   ValidationError,
 } from '../../../../../shared/errors/app.error';
 import { EmployeeModel } from '../../../../employees/infrastructure/persistence/models/employee.model';
+import { RecurringAllowanceModel } from '../models/recurring-allowance.model';
+import { allowanceCents, allowanceMoney, RecurringAllowanceInput, recurringAllowanceCodes } from '../../../domain/recurring-allowance';
 import { EmploymentContractModel } from '../../../../contracts/infrastructure/persistence/models/employment-contract.model';
 import {
   EmployeeSalaryAssignmentModel,
@@ -99,6 +101,9 @@ type SimulationInput = {
 };
 
 const now = (): Date => new Date();
+const allowanceView = (row: RecurringAllowanceModel) => ({
+  ...row.toJSON(), amount: allowanceMoney(allowanceCents(String(row.amount))),
+});
 const today = (): string => now().toISOString().slice(0, 10);
 const validDate = (value: string): boolean => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -138,6 +143,47 @@ const withTenant = async <T>(
   });
 
 export class SequelizeSalaryStructureRepository {
+  async listRecurringAllowances(companyId: number, employeeId: string) {
+    return withTenant(companyId, async transaction => {
+      await this.requireEmployee(companyId, employeeId, transaction);
+      const rows = await RecurringAllowanceModel.findAll({ where: { companyId, employeeId }, order: [['code', 'ASC']], transaction });
+      return rows.map(allowanceView);
+    });
+  }
+
+  async addRecurringAllowances(companyId: number, employeeId: string, items: RecurringAllowanceInput[]) {
+    if (!items.length || items.some(item => !recurringAllowanceCodes.includes(item.code)))
+      throw new ValidationError('Seleccione rubricas recorrentes válidas.');
+    const codes = items.map(item => item.code);
+    if (new Set(codes).size !== codes.length) throw new ConflictError('Uma rubrica repete-se no lote.');
+    const entries = items.map(item => ({ ...item, amount: allowanceMoney(allowanceCents(item.amount)) }));
+    try {
+      return await withTenant(companyId, async transaction => {
+        await this.requireEmployee(companyId, employeeId, transaction, true);
+        if (await RecurringAllowanceModel.count({ where: { companyId, employeeId, code: codes }, transaction }))
+          throw new ConflictError('Uma rubrica do lote já está cadastrada para o trabalhador.');
+        const rows = await RecurringAllowanceModel.bulkCreate(entries.map(item => ({
+          ...item, companyId, employeeId, id: randomUUID(),
+        })), { transaction });
+        return rows.map(allowanceView);
+      });
+    } catch (error) {
+      if (error instanceof UniqueConstraintError) throw new ConflictError('Uma rubrica do lote já está cadastrada.');
+      throw error;
+    }
+  }
+
+  async updateRecurringAllowance(companyId: number, employeeId: string, id: string,
+    input: Omit<RecurringAllowanceInput, 'code'> & { expectedVersion: number }) {
+    const amount = allowanceMoney(allowanceCents(input.amount));
+    return withTenant(companyId, async transaction => {
+      await this.requireEmployee(companyId, employeeId, transaction, true);
+      const row = await RecurringAllowanceModel.findOne({ where: { companyId, employeeId, id }, transaction });
+      if (!row) throw new NotFoundError('Subsídio');
+      if (row.version !== input.expectedVersion) throw new ConflictError('A versão do subsídio foi alterada.');
+      return allowanceView(await row.update({ amount, active: input.active, version: row.version + 1 }, { transaction }));
+    });
+  }
   private readonly componentEvaluator = new SalaryComponentEvaluatorService();
 
   async listComponents(
@@ -850,9 +896,9 @@ export class SequelizeSalaryStructureRepository {
     });
   }
 
-  async resolveSnapshot(companyId: number, employeeId: string, effectiveDate: string) {
+  async resolveSnapshot(companyId: number, employeeId: string, effectiveDate: string, context?: Transaction) {
     if (!validDate(effectiveDate)) throw new ValidationError('A valid effective date is required.');
-    return withTenant(companyId, async (transaction) => {
+    const resolve = async (transaction: Transaction) => {
       await this.requireEmployee(companyId, employeeId, transaction);
       const assignment = await EmployeeSalaryAssignmentModel.findOne({
         where: {
@@ -901,9 +947,29 @@ export class SequelizeSalaryStructureRepository {
         assignmentId: assignment.id,
       });
       return snapshot;
-    }).catch((error: unknown) =>
+    };
+    return (context ? resolve(context) : withTenant(companyId, resolve)).catch((error: unknown) =>
       this.mapUnique(error, 'A salary snapshot for this date is already being resolved.'),
     );
+  }
+
+  async hasEffectiveBase(companyId: number, employeeId: string, effectiveDate: string, transaction: Transaction) {
+    const assignment = await EmployeeSalaryAssignmentModel.findOne({
+      where: {
+        companyId, employeeId, status: 'ACTIVE', effectiveFrom: { [Op.lte]: effectiveDate },
+        [Op.or]: [{ effectiveTo: null }, { effectiveTo: { [Op.gte]: effectiveDate } }],
+      },
+      order: [['effectiveFrom', 'DESC'], ['createdAt', 'DESC'], ['id', 'DESC']],
+      transaction,
+    });
+    if (!assignment) return false;
+    try {
+      const { resolved } = await this.resolveAssignedComponents(companyId, assignment, transaction);
+      return resolved.some(component => component.type === 'BASE_SALARY');
+    } catch (error) {
+      if (error instanceof ValidationError || error instanceof NotFoundError) return false;
+      throw error;
+    }
   }
 
   async createRevision(companyId: number, actorUserId: number, input: RevisionInput) {
@@ -2245,8 +2311,9 @@ export class SequelizeSalaryStructureRepository {
     return version;
   }
 
-  private async requireEmployee(companyId: number, id: string, transaction: Transaction) {
-    const employee = await EmployeeModel.findOne({ where: { companyId, id }, transaction });
+  private async requireEmployee(companyId: number, id: string, transaction: Transaction, lock = false) {
+    const employee = await EmployeeModel.findOne({ where: { companyId, id }, transaction,
+      ...(lock ? { lock: transaction.LOCK.UPDATE } : {}) });
     if (!employee) throw new NotFoundError('Employee');
     return employee;
   }

@@ -1,4 +1,4 @@
-import { col, fn, Model, ModelStatic, Op, WhereOptions } from 'sequelize';
+import { col, fn, literal, Model, ModelStatic, Op, WhereOptions } from 'sequelize';
 import { AuditLogModel } from '../../audit/infrastructure/persistence/models/audit-log.model';
 import { CompanyModel } from '../../tenancy/infrastructure/persistence/models/company.model';
 import {
@@ -58,7 +58,12 @@ const dateFilter = ({ from, to }: PaymentFilters) => ({
   ...(to ? { [Op.lte]: new Date(to + 'T23:59:59.999+01:00') } : {}),
 });
 const hasDates = (filters: PaymentFilters) => Boolean(filters.from || filters.to);
-const companyFilter = ({ companyId }: PaymentFilters) => companyId ? { companyId } : {};
+const companyFilter = ({ companyId }: PaymentFilters): WhereOptions => {
+  if (companyId !== undefined) return { companyId };
+  const dialect = CompanyModel.sequelize!.getDialect();
+  const column = dialect === 'mysql' || dialect === 'mariadb' ? '`isDemo`' : '"isDemo"';
+  return { companyId: { [Op.in]: literal(`(SELECT id FROM companies WHERE ${column} = false)`) } };
+};
 
 function directoryWhere(view: PaymentDirectory, filters: PaymentFilters): WhereOptions {
   const directory: Directory = directories[view];
@@ -67,7 +72,7 @@ function directoryWhere(view: PaymentDirectory, filters: PaymentFilters): WhereO
     ? { [Op.in]: filters.status ? statuses.filter(value => value === filters.status) : statuses }
     : filters.status;
   return {
-    ...companyFilter(filters),
+    ...(view === 'audit' && !filters.companyId ? {} : companyFilter(filters)),
     ...(hasDates(filters) ? { [directory.date ?? 'createdAt']: dateFilter(filters) } : {}),
     ...(status && directory.fields.includes('status') ? { status } : {}),
     ...(filters.providerId && directory.fields.includes('providerId') ? { providerId: filters.providerId } : {}),
@@ -110,7 +115,7 @@ export async function listPlatformPayments(view: PaymentDirectory, filters: Paym
 export async function platformPaymentDetail(view: PaymentDirectory, id: string) {
   const directory: Directory = directories[view];
   const row = await directory.model.findOne({
-    attributes: projection(directory), where: { ...directoryWhere(view, {}), id },
+    attributes: projection(directory), where: { id, ...(view === 'audit' ? { action: { [Op.like]: 'payments.%' } } : {}) },
   });
   if (!row) return null;
   const [record] = await companyNames([plain(row)]);

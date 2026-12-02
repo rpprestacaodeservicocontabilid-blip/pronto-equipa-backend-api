@@ -23,6 +23,8 @@ import {
   simulationSchema,
   structureDecisionSchema,
   updateComponentSchema,
+  recurringAllowancesSchema,
+  updateRecurringAllowanceSchema,
 } from '../schemas/salary-structure.schema';
 
 type Middleware = (req: Request, res: Response, next: NextFunction) => void;
@@ -383,6 +385,29 @@ export const createSalaryStructureRoutes = (
     validateParams('id'),
     (req, res) =>
       controller.read(req, res, (repo, companyId) => repo.getAssignment(companyId, req.params.id)),
+  );
+  router.get(
+    '/employees/:employeeId/allowances',
+    requirePermission('salary-structure:assignments:read'),
+    validateParams('employeeId'),
+    (req, res) => controller.read(req, res,
+      (repo, companyId) => repo.listRecurringAllowances(companyId, req.params.employeeId)),
+  );
+  router.post(
+    '/employees/:employeeId/allowances',
+    requirePermission('salary-structure:assignments:manage'),
+    validateParams('employeeId'),
+    validate('body', recurringAllowancesSchema),
+    (req, res) => controller.write(req, res, 'salary-structure.allowances.created', 'employee_recurring_allowance',
+      (repo, ctx) => repo.addRecurringAllowances(ctx.companyId, req.params.employeeId, req.body.items), 201),
+  );
+  router.put(
+    '/employees/:employeeId/allowances/:id',
+    requirePermission('salary-structure:assignments:manage'),
+    validateParams('employeeId', 'id'),
+    validate('body', updateRecurringAllowanceSchema),
+    (req, res) => controller.write(req, res, 'salary-structure.allowance.updated', 'employee_recurring_allowance',
+      (repo, ctx) => repo.updateRecurringAllowance(ctx.companyId, req.params.employeeId, req.params.id, req.body)),
   );
   router.get(
     '/employees/:employeeId/current',

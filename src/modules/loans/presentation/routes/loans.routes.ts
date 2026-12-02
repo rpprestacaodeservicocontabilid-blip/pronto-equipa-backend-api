@@ -12,6 +12,7 @@ import {
   listLoansSchema,
   loanIdSchema,
   loanStatusActionSchema,
+  installmentStatusSchema,
   policySchema,
   renegotiationDecisionSchema,
   renegotiationSchema,
@@ -236,6 +237,13 @@ export const createLoansRoutes = (
     validateParams('renegotiationId'),
     validate('body', renegotiationDecisionSchema),
     (req, res) => controller.decideRenegotiation(req, res),
+  );
+  router.post(
+    '/:id/installments/:installmentId/status',
+    requirePermission('loans.loans.manage'),
+    validateParams('id', 'installmentId'),
+    validate('body', installmentStatusSchema),
+    (req, res) => controller.setInstallmentStatus(req, res),
   );
   router.post(
     '/:id/status',

@@ -25,16 +25,20 @@ export class SequelizeMembershipReader implements MembershipReaderPort {
       companyId: number;
       userId: number;
       roleId: number;
+      roleName: string | null;
       memberStatus: string;
       companyStatus: string;
     }>(
       `SELECT cm.${quoteColumn('companyId')},
                     cm.${quoteColumn('userId')},
                     cm.${quoteColumn('roleId')},
+                    r.name AS ${quoteColumn('roleName')},
                     cm.status AS ${quoteColumn('memberStatus')},
                     c.status AS ${quoteColumn('companyStatus')}
                FROM company_members cm
                JOIN companies c ON c.id = cm.${quoteColumn('companyId')}
+               LEFT JOIN roles r ON r.id = cm.${quoteColumn('roleId')}
+                AND (r.${quoteColumn('companyId')} IS NULL OR r.${quoteColumn('companyId')} = c.id)
               WHERE cm.${quoteColumn('companyId')} = :companyId
                 AND cm.${quoteColumn('userId')} = :userId
               LIMIT 1`,
@@ -54,6 +58,7 @@ export class SequelizeMembershipReader implements MembershipReaderPort {
       companyId: Number(row.companyId),
       userId: Number(row.userId),
       roleId: Number(row.roleId),
+      roleName: row.roleName,
       memberStatus: String(row.memberStatus),
       companyStatus: String(row.companyStatus),
     };

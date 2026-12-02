@@ -54,20 +54,57 @@ function zip(files: Record<string, string>): Buffer {
   return Buffer.concat([...chunks, central, end]);
 }
 export function payrollXlsx(rows: string[][]): Buffer {
-  const sheet = `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.map((row, i) => `<row r="${i + 1}">${row.map((value) => `<c t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`).join('')}</row>`).join('')}</sheetData></worksheet>`;
+  return tabularXlsx([{ name: 'Payroll', rows }]);
+}
+
+function columnName(index: number): string {
+  let value = index + 1;
+  let label = '';
+  while (value > 0) {
+    value -= 1;
+    label = String.fromCharCode(65 + value % 26) + label;
+    value = Math.floor(value / 26);
+  }
+  return label;
+}
+
+export function tabularXlsx(sheets: Array<{ name: string; rows: string[][]; widths?: number[] }>): Buffer {
+  const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const rels = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const paths = sheets.map((_, index) => `worksheets/sheet${index + 1}.xml`);
+  const formatted = sheets.some(sheet => sheet.widths);
+  const sheetFiles = Object.fromEntries(sheets.map(({ rows, widths }, index) => {
+    const columns = widths ? `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${widths.map((width, i) =>
+      `<col min="${i + 1}" max="${i + 1}" width="${width}" customWidth="1"/>`).join('')}</cols>` : '';
+    const body = rows.map((row, i) => `<row r="${i + 1}">${row.map((value, column) =>
+      `<c r="${columnName(column)}${i + 1}" t="inlineStr"${widths && i === 0 ? ' s="1"' : ''}><is><t xml:space="preserve">${xml(value)}</t></is></c>`).join('')}</row>`).join('');
+    return [`xl/${paths[index]}`, `<worksheet xmlns="${ns}">${columns}<sheetData>${body}</sheetData></worksheet>`];
+  }));
   return zip({
-    '[Content_Types].xml':
-      '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
-    '_rels/.rels':
-      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
-    'xl/workbook.xml':
-      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Payroll" sheetId="1" r:id="rId1"/></sheets></workbook>',
-    'xl/_rels/workbook.xml.rels':
-      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
-    'xl/worksheets/sheet1.xml': sheet,
+    '[Content_Types].xml': `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${paths.map(path =>
+      `<Override PartName="/xl/${path}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}${formatted
+      ? '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' : ''}</Types>`,
+    '_rels/.rels': `<Relationships xmlns="${rels}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+    'xl/workbook.xml': `<workbook xmlns="${ns}" xmlns:r="${rel}">${formatted ? '<bookViews><workbookView/></bookViews>' : ''}<sheets>${sheets.map(({ name }, index) =>
+      `<sheet name="${xml(name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')}</sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': `<Relationships xmlns="${rels}">${paths.map((path, index) =>
+      `<Relationship Id="rId${index + 1}" Type="${rel}/worksheet" Target="${path}"/>`).join('')}${formatted
+      ? `<Relationship Id="rId${paths.length + 1}" Type="${rel}/styles" Target="styles.xml"/>` : ''}</Relationships>`,
+    ...(formatted && { 'xl/styles.xml': `<styleSheet xmlns="${ns}">
+      <fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>
+      <fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>
+      <fill><patternFill patternType="solid"><fgColor rgb="FF214761"/><bgColor indexed="64"/></patternFill></fill></fills>
+      <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+      <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+      <cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+      <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs>
+      <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+      </styleSheet>` }),
+    ...sheetFiles,
   });
 }
-export function payrollPdf(rows: string[][]): Buffer {
+export function payrollPdf(rows: string[][], options?: { fitToOnePage?: boolean }): Buffer {
   const objects: string[] = [
     '',
     '',
@@ -75,8 +112,14 @@ export function payrollPdf(rows: string[][]): Buffer {
   ];
   const pages: number[] = [];
   const lines = rows.map((row) => row.join(' | '));
-  const wrapped = lines.flatMap((line) => line.match(/.{1,110}/g) ?? ['']);
-  for (let offset = 0; offset < wrapped.length; offset += 45) {
+  const fit = options?.fitToOnePage === true;
+  const wrapped = fit ? lines : lines.flatMap((line) => line.match(/.{1,110}/g) ?? ['']);
+  const pageSize = fit ? Math.max(1, wrapped.length) : 45;
+  const width = wrapped.reduce((largest, line) => Math.max(largest, line.length), 1);
+  const font = fit ? Math.min(8, 792 / (width * 0.6), 534 / (pageSize * 1.5)) : 8;
+  const fontSize = fit ? font.toFixed(6) : '8';
+  const lineHeight = fit ? (font * 1.5).toFixed(6) : '12';
+  for (let offset = 0; offset < (fit ? Math.max(1, wrapped.length) : wrapped.length); offset += pageSize) {
     const page = objects.length + 1,
       content = page + 1;
     pages.push(page);
@@ -85,8 +128,8 @@ export function payrollPdf(rows: string[][]): Buffer {
     );
     const escape = (value: string) =>
       value.replace(/[^\x20-\xff]/g, '?').replace(/[\\()]/g, '\\$&');
-    const stream = `BT /F1 8 Tf 25 565 Td 12 TL ${wrapped
-      .slice(offset, offset + 45)
+    const stream = `BT /F1 ${fontSize} Tf 25 565 Td ${lineHeight} TL ${wrapped
+      .slice(offset, offset + pageSize)
       .map((line) => `(${escape(line)}) Tj T*`)
       .join('\n')} ET`;
     objects.push(

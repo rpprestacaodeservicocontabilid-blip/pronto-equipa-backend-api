@@ -1,3 +1,5 @@
+import type { RecurringAllowanceInput } from '../../domain/recurring-allowance';
+
 type VersionInput = {
   componentType: string;
   calculationMethod: string;
@@ -52,6 +54,10 @@ type SimulationInput = {
 };
 /** Operation inputs and opaque read results; no ORM types cross this boundary. */
 export interface SalaryStructureRepositoryPort {
+  listRecurringAllowances(companyId: number, employeeId: string): Promise<object>;
+  addRecurringAllowances(companyId: number, employeeId: string, items: RecurringAllowanceInput[]): Promise<object>;
+  updateRecurringAllowance(companyId: number, employeeId: string, id: string,
+    input: Omit<RecurringAllowanceInput, 'code'> & { expectedVersion: number }): Promise<object>;
   listComponents(
     companyId: number,
     query: {

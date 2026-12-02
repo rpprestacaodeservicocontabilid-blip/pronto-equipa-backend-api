@@ -8,6 +8,7 @@ import {
 } from '../../../audit/infrastructure/bootstrap/audit.bootstrap';
 
 import { SequelizeCompanyRepository } from '../persistence/repositories/sequelize-company.repository';
+import { SequelizeCompanyAccessPreferences } from '../persistence/repositories/sequelize-company-access-preferences';
 import { SequelizeCompanyMemberRepository } from '../persistence/repositories/sequelize-company-member.repository';
 import { SequelizeCompanyRoleRepository } from '../persistence/repositories/sequelize-company-role.repository';
 import { SequelizeCompanyReader } from '../persistence/readers/sequelize-company.reader';
@@ -40,6 +41,10 @@ import {
   createPlatformCompanyRoutes,
 } from '../../presentation/routes/company.routes';
 import { createCompanyScopedRoutes } from '../../presentation/routes/company-scoped.routes';
+import { createCompanyAccessRoutes, createCompanyInvitationRoutes } from '../../presentation/routes/company-access.routes';
+import { CompanyModel } from '../persistence/models/company.model';
+import { companyBankDetailsSchema } from '../../presentation/schemas/company.schema';
+import { NotFoundError } from '../../../../shared/errors/app.error';
 
 import '../persistence/associations';
 
@@ -129,13 +134,11 @@ export const createTenancyModule = (options: TenancyModuleOptions): TenancyModul
   const updateMemberUseCase = new UpdateMemberUseCase(
     memberRepository,
     audit,
-    new SequelizeCompanyAccessDirectory(),
   );
 
   const removeMemberUseCase = new RemoveMemberUseCase(
     memberRepository,
     audit,
-    new SequelizeCompanyAccessDirectory(),
   );
 
   // ============================================================
@@ -188,13 +191,34 @@ export const createTenancyModule = (options: TenancyModuleOptions): TenancyModul
   // ROTAS
   // ============================================================
 
+  const accessPreferences = new SequelizeCompanyAccessPreferences(audit);
   const companyRoutes = createCompanyRoutes(companyController);
+  companyRoutes.use(createCompanyAccessRoutes(accessPreferences));
 
   const companyScopedRoutes = createCompanyScopedRoutes({
     companyController,
     memberController,
     roleController,
     requirePermission: options.requirePermission,
+  });
+  companyScopedRoutes.use(createCompanyInvitationRoutes(accessPreferences, options.requirePermission));
+  const bankAccess = options.requirePermission('company.update');
+  companyScopedRoutes.get('/bank-details', bankAccess, async (req, res) => {
+    const company = await CompanyModel.findByPk(req.tenant!.companyId, { attributes: ['bankDetails'] });
+    if (!company) throw new NotFoundError('Company');
+    res.json({ success: true, data: company.bankDetails });
+  });
+  companyScopedRoutes.put('/bank-details', bankAccess, async (req, res) => {
+    const bankDetails = companyBankDetailsSchema.parse(req.body);
+    const companyId = req.tenant!.companyId;
+    const [updated] = await CompanyModel.update({ bankDetails }, { where: { id: companyId, status: 'ACTIVE' } });
+    if (!updated && !(await CompanyModel.findOne({ where: { id: companyId, status: 'ACTIVE' }, attributes: ['id'] })))
+      throw new NotFoundError('Company');
+    await audit.record({
+      companyId, actorUserId: req.user!.userId, action: 'company.bank_details.updated',
+      entityType: 'company', entityId: companyId, after: { configured: bankDetails !== null },
+    });
+    res.json({ success: true, data: bankDetails });
   });
 
   const platformCompanyRoutes = createPlatformCompanyRoutes(companyController);

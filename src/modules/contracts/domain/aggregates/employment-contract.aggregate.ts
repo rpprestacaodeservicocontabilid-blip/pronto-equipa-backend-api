@@ -9,6 +9,7 @@ export const CONTRACT_STATUSES = [
   'APPROVED',
   'ACTIVE',
   'SUSPENDED',
+  'RENEWED',
   'EXPIRED',
   'TERMINATED',
   'REJECTED',
@@ -31,6 +32,7 @@ export interface EmploymentContractProps {
   salaryAmount: string | null;
   terms: Record<string, unknown>;
   version: number;
+  previousContractId?: string | null;
 }
 
 export class EmploymentContract {
@@ -78,8 +80,9 @@ export class EmploymentContract {
       DRAFT: ['PENDING_APPROVAL', 'CANCELLED'],
       PENDING_APPROVAL: ['APPROVED', 'REJECTED', 'CANCELLED'],
       APPROVED: ['ACTIVE', 'CANCELLED'],
-      ACTIVE: ['SUSPENDED', 'TERMINATED', 'EXPIRED'],
-      SUSPENDED: ['ACTIVE', 'TERMINATED', 'EXPIRED'],
+      ACTIVE: ['SUSPENDED', 'TERMINATED', 'RENEWED', 'CANCELLED'],
+      SUSPENDED: ['ACTIVE', 'TERMINATED', 'CANCELLED'],
+      RENEWED: [],
       EXPIRED: [],
       TERMINATED: [],
       REJECTED: [],
@@ -92,8 +95,8 @@ export class EmploymentContract {
   }
 
   assertRenewable(newEndDate: string): void {
-    if (!['ACTIVE', 'EXPIRED'].includes(this.props.status) || !this.props.endDate) {
-      throw new ConflictError('Only a fixed-term contract with an end date can be renewed.');
+    if (this.props.status !== 'ACTIVE' || !this.props.endDate) {
+      throw new ConflictError('Only an active fixed-term contract can be renewed.');
     }
     ContractPeriod.create(this.props.startDate, newEndDate);
     if (newEndDate <= this.props.endDate) {

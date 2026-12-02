@@ -27,6 +27,8 @@ export const movementTypeSchema = z.enum([
   'RELEASE',
   'USAGE',
 ]);
+const balanceYearSchema = z.coerce.number().int().min(1900).max(9998);
+export const balanceQuerySchema = z.object({ year: balanceYearSchema.optional() });
 
 // ----------------------------------------------------------
 // Contas, direitos e saldos
@@ -57,6 +59,7 @@ export const adjustBalanceSchema = z.object({
     .refine((value) => value !== 0, 'Adjustment days cannot be zero.')
     .refine((value) => Math.abs(value) <= 3660, 'Adjustment is out of range.'),
   reason: z.string().trim().min(1).max(500),
+  year: balanceYearSchema.optional(),
   referenceId: leaveIdSchema.nullable().optional(),
 });
 
@@ -80,6 +83,7 @@ export const listMovementsSchema = z.object({
 const segmentSchema = z.object({
   startDate: dateOnly,
   endDate: dateOnly,
+  days: z.coerce.number().int().min(1).max(366).optional(),
 });
 
 const segmentsSchema = z
@@ -110,12 +114,22 @@ const segmentsSchema = z
     }
   });
 
-export const createLeaveRequestSchema = z.object({
+const leaveRequestFields = z.object({
   employeeId: employeeIdSchema,
   leaveType: leaveTypeSchema.optional(),
   reason: z.string().trim().max(1000).nullable().optional(),
-  segments: segmentsSchema,
 });
+
+export const createLeaveRequestSchema = z.union([leaveRequestFields.extend({
+  segments: segmentsSchema,
+  submit: z.boolean().optional(),
+}), leaveRequestFields.extend(segmentSchema.shape).extend({
+  observations: z.string().trim().max(1000).nullable().optional(),
+}).refine(value => value.endDate >= value.startDate, {
+  message: 'Leave end date cannot be before the start date.', path: ['endDate'],
+}).transform(({ startDate, endDate, days, observations, reason, ...value }) => ({
+  ...value, reason: observations ?? reason, segments: [{ startDate, endDate, days }], submit: true,
+}))]);
 
 export const updateLeaveRequestSchema = z
   .object({
@@ -206,6 +220,10 @@ export const calendarQuerySchema = z
     message: 'End date cannot be before the start date.',
     path: ['endDate'],
   });
+export const suggestDaysQuerySchema = segmentSchema.pick({ startDate: true, endDate: true })
+  .refine(value => value.endDate >= value.startDate, {
+    message: 'End date cannot be before the start date.', path: ['endDate'],
+  });
 
 export const absencesQuerySchema = z.object({
   date: dateOnly,
@@ -215,6 +233,7 @@ export const balancesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   employeeId: employeeIdSchema.optional(),
+  year: balanceYearSchema.optional(),
 });
 
 export const takenDaysQuerySchema = z.object({

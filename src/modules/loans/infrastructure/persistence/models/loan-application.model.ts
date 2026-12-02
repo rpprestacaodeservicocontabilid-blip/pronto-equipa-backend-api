@@ -23,6 +23,7 @@ export interface LoanApplicationAttributes {
   requestedAmount: string;
   currency: string;
   installmentCount: number;
+  fixedInstallmentAmount?: string | null;
   frequency: 'MONTHLY' | 'BIWEEKLY' | 'WEEKLY';
   firstDueDate: string;
   annualInterestBps: number;
@@ -48,6 +49,7 @@ export class LoanApplicationModel
   declare requestedAmount: string;
   declare currency: string;
   declare installmentCount: number;
+  declare fixedInstallmentAmount: string | null;
   declare frequency: 'MONTHLY' | 'BIWEEKLY' | 'WEEKLY';
   declare firstDueDate: string;
   declare annualInterestBps: number;
@@ -68,6 +70,7 @@ LoanApplicationModel.init(
     requestedAmount: { type: DataTypes.DECIMAL(15, 2), allowNull: false },
     currency: { type: DataTypes.STRING(3), allowNull: false },
     installmentCount: { type: DataTypes.INTEGER.UNSIGNED, allowNull: false },
+    fixedInstallmentAmount: { type: DataTypes.DECIMAL(15, 2), allowNull: true },
     frequency: { type: DataTypes.STRING(20), allowNull: false },
     firstDueDate: { type: DataTypes.DATEONLY, allowNull: false },
     annualInterestBps: { type: DataTypes.INTEGER.UNSIGNED, allowNull: false, defaultValue: 0 },

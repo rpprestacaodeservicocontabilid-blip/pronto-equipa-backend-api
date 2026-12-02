@@ -8,6 +8,7 @@ export interface DocumentUploadPort {
     sizeBytes: number;
     mimeType: string;
     partSizeBytes: number;
+    immutable?: boolean;
   }): Promise<{
     storageKey: string;
     mode: 'SINGLE' | 'MULTIPART';
@@ -23,7 +24,7 @@ export interface DocumentUploadPort {
   abortUpload(storageKey: string, multipartUploadId?: string): Promise<void>;
   downloadUrl(storageKey: string, expiresSeconds: number): Promise<string>;
   readObject(storageKey: string): Promise<Buffer>;
-  promoteObject(sourceKey: string, destinationKey: string): Promise<void>;
+  promoteObject(sourceKey: string, destinationKey: string, verified?: { bytes: Buffer; mimeType: string }): Promise<void>;
   deleteObject(storageKey: string): Promise<void>;
 }
 export interface DocumentScannerPort {

@@ -24,6 +24,7 @@ export class EmploymentContractModel
   declare salaryAmount: string | null;
   declare terms: Record<string, unknown>;
   declare version: number;
+  declare previousContractId: string | null;
   declare createdAt: Date;
   declare updatedAt: Date;
 }
@@ -43,6 +44,7 @@ EmploymentContractModel.init(
     salaryAmount: { type: DataTypes.DECIMAL(15, 2), allowNull: true },
     terms: { type: DataTypes.JSON, allowNull: false },
     version: { type: DataTypes.INTEGER.UNSIGNED, allowNull: false, defaultValue: 1 },
+    previousContractId: { type: DataTypes.UUID, allowNull: true },
     createdAt: { type: DataTypes.DATE, allowNull: false },
     updatedAt: { type: DataTypes.DATE, allowNull: false },
   },

@@ -1,5 +1,6 @@
 import { Op } from 'sequelize';
 import { EmploymentContractModel } from '../../../contracts/infrastructure/persistence/models/employment-contract.model';
+import { withLeaveTenant } from '../persistence/leave-tenant-transaction';
 import {
   ActiveContractSummary,
   ContractReader,
@@ -19,7 +20,7 @@ export class SequelizeContractReader implements ContractReader {
     startDate: string,
     endDate: string,
   ): Promise<ActiveContractSummary | null> {
-    const row = await EmploymentContractModel.findOne({
+    const row = await withLeaveTenant(companyId, transaction => EmploymentContractModel.findOne({
       where: {
         companyId,
         employeeId,
@@ -28,7 +29,8 @@ export class SequelizeContractReader implements ContractReader {
         [Op.or]: [{ endDate: null }, { endDate: { [Op.gte]: endDate } }],
       },
       order: [['startDate', 'DESC']],
-    });
+      transaction,
+    }));
     if (!row) return null;
 
     return {

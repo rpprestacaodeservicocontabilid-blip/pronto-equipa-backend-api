@@ -1,22 +1,23 @@
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
+import { createHash } from 'crypto';
 import type { IdempotencyStore } from '../../../../shared/application/idempotency';
 import { ConflictError, NotFoundError, ValidationError } from '../../../../shared/errors/app.error';
 import { LeaveRequestProps } from '../../domain/aggregates/leave-request.aggregate';
 import {
   LeaveNotFoundError,
-  LeavePeriodOverlapError,
+  LeaveAccountExistsError,
   SelfApprovalForbiddenError,
 } from '../../domain/errors/leave.error';
 import { LeaveRepository, LeaveRequestListQuery } from '../../domain/repositories/leave.repository';
 import { LeaveWorkUnit } from '../../domain/repositories/leave-work-unit';
 import { LeaveDaysCalculator } from '../../domain/services/leave-days-calculator.service';
-import { BLOCKING_LEAVE_STATUSES } from '../../domain/value-objects/leave-status.vo';
+import { LeavePeriod } from '../../domain/value-objects/leave-period.vo';
 import { ContractReader } from '../ports/contract-reader.port';
 import { EmployeeReader } from '../ports/employee-reader.port';
 import { WorkCalendarReader } from '../ports/work-calendar-reader.port';
 
 type ActorInput = { companyId: number; actorUserId: number };
-type SegmentInput = { startDate: string; endDate: string };
+type SegmentInput = { startDate: string; endDate: string; days?: number };
 
 /** Transições críticas que aceitam `Idempotency-Key`. */
 type IdempotentAction<T> = ActorInput & { id?: string; idempotencyKey?: string } & T;
@@ -33,7 +34,7 @@ type IdempotentAction<T> = ActorInput & { id?: string; idempotencyKey?: string }
  *   - idempotência em approve/complete/cancel (`Idempotency-Key`);
  *   - auditoria best-effort depois de cada operação confirmada.
  *
- * A atomicidade transaccional (saldo bloqueado, outbox) vive na
+ * A atomicidade das decisões, conflitos e eventos vive na
  * `LeaveWorkUnit` — este caso de uso orquestra e audita.
  */
 export class ManageLeaveRequestsUseCase {
@@ -64,21 +65,18 @@ export class ManageLeaveRequestsUseCase {
       employeeId: string;
       leaveType?: string;
       reason?: string | null;
+      submit?: boolean;
       segments: SegmentInput[];
     },
   ): Promise<LeaveRequestProps> {
     const employee = await this.employees.findActive(input.companyId, input.employeeId);
     if (!employee) throw new NotFoundError('Employee');
 
-    const segments = await this.calculateSegments(
-      input.companyId,
-      input.employeeId,
-      input.segments,
-    );
+    const segments = await this.calculateSegments(input.companyId, input.segments);
 
     // Contrato activo cobrindo o intervalo inteiro (RN-006).
-    const { startDate } = input.segments[0];
-    const last = input.segments[input.segments.length - 1];
+    const { startDate } = segments[0];
+    const last = segments[segments.length - 1];
     const contract = await this.contracts.findActiveCovering(
       input.companyId,
       input.employeeId,
@@ -92,19 +90,20 @@ export class ManageLeaveRequestsUseCase {
     // Conta por trabalhador — criada sob demanda (RF-001).
     let account = await this.repository.findAccountByEmployee(input.companyId, input.employeeId);
     if (!account) {
-      account = await this.workUnit.createAccount({
-        companyId: input.companyId,
-        employeeId: input.employeeId,
-        actorUserId: input.actorUserId,
-      });
-      await this.audit.record({
-        companyId: input.companyId,
-        actorUserId: input.actorUserId,
-        action: 'leave.account_created',
-        entityType: 'leave_account',
-        entityId: account.id,
-        after: { employeeId: account.employeeId, status: account.status },
-      });
+      try {
+        account = await this.workUnit.createAccount({
+          companyId: input.companyId, employeeId: input.employeeId, actorUserId: input.actorUserId,
+        });
+        await this.audit.record({
+          companyId: input.companyId, actorUserId: input.actorUserId, action: 'leave.account_created',
+          entityType: 'leave_account', entityId: account.id,
+          after: { employeeId: account.employeeId, status: account.status },
+        });
+      } catch (error) {
+        if (!(error instanceof LeaveAccountExistsError)) throw error;
+        account = await this.repository.findAccountByEmployee(input.companyId, input.employeeId);
+        if (!account) throw error;
+      }
     }
 
     const created = await this.workUnit.createRequest({
@@ -113,6 +112,7 @@ export class ManageLeaveRequestsUseCase {
       accountId: account.id,
       leaveType: input.leaveType,
       reason: input.reason,
+      submit: input.submit,
       segments,
       actorUserId: input.actorUserId,
     });
@@ -144,11 +144,9 @@ export class ManageLeaveRequestsUseCase {
       segments?: SegmentInput[];
     },
   ): Promise<LeaveRequestProps> {
-    const existing = await this.requireRequest(input.companyId, input.id);
-
     let segments: Array<{ startDate: string; endDate: string; calculatedDays: number }> | undefined;
     if (input.segments?.length) {
-      segments = await this.calculateSegments(input.companyId, existing.employeeId, input.segments);
+      segments = await this.calculateSegments(input.companyId, input.segments);
     }
 
     const updated = await this.workUnit.updateDraftRequest({
@@ -178,17 +176,6 @@ export class ManageLeaveRequestsUseCase {
 
   /** RF-020: submete para aprovação — valida sobreposições (RN-017). */
   async submit(input: ActorInput & { id: string; expectedVersion: number }) {
-    const existing = await this.requireRequest(input.companyId, input.id);
-    await this.assertNoOverlap(
-      input.companyId,
-      existing.employeeId,
-      existing.periods.map((period) => ({
-        startDate: period.startDate,
-        endDate: period.endDate,
-      })),
-      input.id,
-    );
-
     const updated = await this.workUnit.submitRequest({
       companyId: input.companyId,
       requestId: input.id,
@@ -208,8 +195,8 @@ export class ManageLeaveRequestsUseCase {
   }
 
   /**
-   * RF-025: aprova e reserva o saldo (RN-018 revalida dentro da
-   * transacção). Auto-aprovação proibida por omissão (CA-030).
+   * RF-025: aprova com verificação transaccional de conflitos.
+   * Auto-aprovação proibida por omissão (CA-030).
    * Aceita `Idempotency-Key`.
    */
   async approve(
@@ -219,7 +206,7 @@ export class ManageLeaveRequestsUseCase {
       comments?: string | null;
     }>,
   ) {
-    return this.withIdempotency(input.idempotencyKey, async () => {
+    return this.withIdempotency(input, 'approve', async () => {
       const existing = await this.requireRequest(input.companyId, input.id);
       this.assertNotSelfApproval(existing.createdByUserId, input.actorUserId);
 
@@ -305,7 +292,7 @@ export class ManageLeaveRequestsUseCase {
 
   /** RF-021 / RN-020: cancela e liberta a reserva. Aceita `Idempotency-Key`. */
   async cancel(input: IdempotentAction<{ id: string; expectedVersion: number }>) {
-    return this.withIdempotency(input.idempotencyKey, async () => {
+    return this.withIdempotency(input, 'cancel', async () => {
       await this.requireRequest(input.companyId, input.id);
 
       const updated = await this.workUnit.cancelRequest({
@@ -336,14 +323,10 @@ export class ManageLeaveRequestsUseCase {
     },
   ) {
     const existing = await this.requireRequest(input.companyId, input.id);
-    const segments = await this.calculateSegments(
-      input.companyId,
-      existing.employeeId,
-      input.segments,
-    );
+    const segments = await this.calculateSegments(input.companyId, input.segments);
 
-    const { startDate } = input.segments[0];
-    const last = input.segments[input.segments.length - 1];
+    const { startDate } = segments[0];
+    const last = segments[segments.length - 1];
     const contract = await this.contracts.findActiveCovering(
       input.companyId,
       existing.employeeId,
@@ -353,8 +336,6 @@ export class ManageLeaveRequestsUseCase {
     if (!contract) {
       throw new ValidationError('No active contract covers the rescheduled leave period.');
     }
-
-    await this.assertNoOverlap(input.companyId, existing.employeeId, input.segments, input.id);
 
     const updated = await this.workUnit.rescheduleRequest({
       companyId: input.companyId,
@@ -441,7 +422,7 @@ export class ManageLeaveRequestsUseCase {
   async complete(
     input: IdempotentAction<{ id: string; expectedVersion: number; usedDays?: number }>,
   ) {
-    return this.withIdempotency(input.idempotencyKey, async () => {
+    return this.withIdempotency(input, 'complete', async () => {
       await this.requireRequest(input.companyId, input.id);
       const updated = await this.workUnit.completeRequest({
         companyId: input.companyId,
@@ -474,6 +455,13 @@ export class ManageLeaveRequestsUseCase {
     return this.repository.listRequests(companyId, query);
   }
 
+  async suggestDays(companyId: number, startDate: string, endDate: string) {
+    LeavePeriod.create(startDate, endDate);
+    const calendar = await this.calendars.getCalendar(companyId, startDate, endDate);
+    const suggestedDays = new LeaveDaysCalculator(calendar).suggestWorkingDays(startDate, endDate);
+    return { startDate, endDate, suggestedDays };
+  }
+
   /** Histórico: segmentos + decisões (RN-031 / RF-031). */
   async history(companyId: number, id: string) {
     await this.requireRequest(companyId, id);
@@ -499,57 +487,34 @@ export class ManageLeaveRequestsUseCase {
   /** Calcula a duração útil de cada segmento com o calendário (RN-016). */
   private async calculateSegments(
     companyId: number,
-    employeeId: string,
     segments: SegmentInput[],
   ): Promise<Array<{ startDate: string; endDate: string; calculatedDays: number }>> {
     if (!segments?.length) {
       throw new ValidationError('A leave request requires at least one period.');
     }
 
-    const calendar = await this.calendars.getCalendar(
-      companyId,
-      segments[0].startDate,
-      segments[segments.length - 1].endDate,
-    );
-    const calculator = new LeaveDaysCalculator(calendar);
-
-    return segments.map((segment) => ({
-      startDate: segment.startDate,
-      endDate: segment.endDate,
-      calculatedDays: calculator.countWorkingDays(segment.startDate, segment.endDate),
-    }));
-  }
-
-  /** RN-017: nenhum segmento pode sobrepor-se a pedido comprometido. */
-  private async assertNoOverlap(
-    companyId: number,
-    employeeId: string,
-    segments: ReadonlyArray<{ startDate: string; endDate: string }>,
-    excludeRequestId?: string,
-  ): Promise<void> {
-    for (const segment of segments) {
-      const overlaps = await this.repository.findOverlappingPeriods(
-        companyId,
-        employeeId,
-        segment.startDate,
-        segment.endDate,
-        excludeRequestId,
-      );
-      const blocking = overlaps.filter((period) =>
-        (BLOCKING_LEAVE_STATUSES as readonly string[]).includes(period.status),
-      );
-      if (blocking.length > 0) {
-        throw new LeavePeriodOverlapError(blocking[0].requestId);
-      }
+    const ordered = [...segments].sort((a, b) => a.startDate.localeCompare(b.startDate));
+    const calculated = [];
+    for (const { startDate, endDate, days } of ordered) {
+      calculated.push({ startDate, endDate, calculatedDays: days ??
+        (await this.suggestDays(companyId, startDate, endDate)).suggestedDays });
     }
+    return calculated;
   }
 
   /**
    * Envolvente de idempotência (fluxo find → claim → execute →
    * complete/release) para approve/complete/cancel.
    */
-  private async withIdempotency<T>(key: string | undefined, run: () => Promise<T>): Promise<T> {
-    if (!key) return run();
+  private async withIdempotency<T>(
+    input: ActorInput & { id: string; idempotencyKey?: string },
+    action: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (!input.idempotencyKey) return run();
+    const key = createHash('sha256').update(JSON.stringify(
+      [input.companyId, input.actorUserId, input.id, action, input.idempotencyKey],
+    )).digest('hex');
 
     const existing = await this.idempotency.find<T>(key);
     if (existing?.status === 'completed' && existing.response !== undefined) {

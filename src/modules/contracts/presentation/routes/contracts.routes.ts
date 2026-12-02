@@ -7,6 +7,7 @@ import {
   createContractTypeSchema,
   documentSchema,
   expiringContractsSchema,
+  expirationPolicySchema,
   listContractsSchema,
   renewContractSchema,
   rejectContractSchema,
@@ -52,6 +53,12 @@ export const createContractsRoutes = (
     validate('query', expiringContractsSchema),
     (req, res) => controller.expiring(req, res),
   );
+  router.get('/compliance', requirePermission('contracts.read'), validate('query', expiringContractsSchema),
+    (req, res) => controller.expiring(req, res, true));
+  router.get('/expiration-policy', requirePermission('contracts.read'),
+    (req, res) => controller.expirationWindows(req, res));
+  router.put('/expiration-policy', requirePermission('contracts.types.manage'), validate('body', expirationPolicySchema),
+    (req, res) => controller.setExpirationWindows(req, res));
   router.get('/types', requirePermission('contracts.read'), (req, res) =>
     controller.types(req, res),
   );
@@ -109,6 +116,8 @@ export const createContractsRoutes = (
     validate('body', transitionSchema),
     (req, res) => controller.transition(req, res, 'CANCELLED'),
   );
+  router.post('/:id/annul', requirePermission('contracts.terminate'), validateId, validate('body', rejectContractSchema),
+    (req, res) => controller.transition(req, res, 'CANCELLED', 'ANNULMENT'));
   router.post(
     '/:id/renewals',
     requirePermission('contracts.renew'),

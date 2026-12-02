@@ -12,3 +12,4 @@ logs/
 *.exe
 node_modules
 uploads/
+resources/bai/renderer/target/

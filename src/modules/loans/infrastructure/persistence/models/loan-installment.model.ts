@@ -10,7 +10,7 @@ interface LoanInstallmentAttributes {
   dueDate: string;
   principalDue: string;
   interestDue: string;
-  status: 'PENDING' | 'PARTIALLY_PAID' | 'PAID' | 'SUSPENDED';
+  status: 'PENDING' | 'PARTIALLY_PAID' | 'PAID' | 'SUSPENDED' | 'CANCELLED';
 }
 
 export class LoanInstallmentModel
@@ -25,7 +25,7 @@ export class LoanInstallmentModel
   declare dueDate: string;
   declare principalDue: string;
   declare interestDue: string;
-  declare status: 'PENDING' | 'PARTIALLY_PAID' | 'PAID' | 'SUSPENDED';
+  declare status: LoanInstallmentAttributes['status'];
 }
 
 LoanInstallmentModel.init(

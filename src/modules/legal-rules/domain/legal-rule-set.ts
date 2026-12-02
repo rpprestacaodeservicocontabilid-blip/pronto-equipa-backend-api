@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { z } from 'zod';
 import type { LegalGovernance } from './legal-governance';
 import { ValidationError } from '../../../shared/errors/app.error';
+import { AO_2026_ENGINE, ao2026Brackets } from '../../payroll-engine/domain/rules/ao-2026';
 
 const decimal = z.string().regex(/^(0|[1-9]\d{0,15})(\.\d{1,6})?$/);
 const rate = z.string().regex(/^(0(\.\d{1,6})?|1(\.0{1,6})?)$/);
@@ -15,6 +16,7 @@ const dateOnly = z
 
 export const legalRuleDefinitionSchema = z
   .object({
+    payrollProfile: z.literal(AO_2026_ENGINE).optional(),
     roundingPolicy: z
       .object({ mode: z.enum(['HALF_UP', 'HALF_EVEN', 'DOWN', 'UP']), scale: z.literal(2) })
       .strict(),
@@ -50,6 +52,8 @@ export const legalRuleDefinitionSchema = z
                 to: decimal.nullable().optional(),
                 rate,
                 deduction: decimal.optional(),
+                fixedAmount: decimal.optional(),
+                excessFrom: decimal.optional(),
               })
               .strict(),
           )
@@ -122,6 +126,22 @@ export function validateLegalRuleSet(input: LegalRuleSetInput): LegalRuleDefinit
       parsed.error.flatten().fieldErrors as Record<string, string>,
     );
   const rules = parsed.data;
+  if (rules.payrollProfile) {
+    const { socialSecurityRules: inss, incomeTaxRules: irt } = rules;
+    const matches = irt.brackets.length === ao2026Brackets.length && irt.brackets.every((row, index) => {
+      const expected = ao2026Brackets[index];
+      return row.fixedAmount !== undefined && row.excessFrom !== undefined &&
+        (row.to == null ? expected.to === null : expected.to !== null && decimalMicros(row.to) === decimalMicros(expected.to)) &&
+        (['from', 'fixedAmount', 'rate', 'excessFrom'] as const).every(key => decimalMicros(row[key]!) === decimalMicros(expected[key]));
+    });
+    if (!matches || decimalMicros(inss.employeeRate) !== 30000n || decimalMicros(inss.employerRate) !== 80000n ||
+        inss.includedComponentCodes || inss.excludedComponentCodes || inss.minimumBase || inss.maximumBase ||
+        irt.includedComponentCodes || irt.excludedComponentCodes || (irt.exemptionAmount && decimalMicros(irt.exemptionAmount) !== 0n) ||
+        irt.brackets.some(row => row.deduction !== undefined) ||
+        irt.calculation !== 'MARGINAL' || irt.socialSecurityDeductible !== true ||
+        input.effectiveFrom < '2026-01-01' || !input.effectiveTo || input.effectiveTo > '2026-12-31')
+      throw new ValidationError('O perfil mensal exige a tabela de IRT e as taxas de INSS de 2026 com vigência delimitada.');
+  }
   if (rules.laborRules.prorationBasis === 'FIXED_PERIOD_DAYS' && !rules.laborRules.fixedPeriodDays)
     throw new ValidationError('FIXED_PERIOD_DAYS requires fixedPeriodDays.');
   const engineMaximum = 1_000_000_000n;

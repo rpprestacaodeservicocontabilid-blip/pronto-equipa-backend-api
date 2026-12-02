@@ -313,6 +313,39 @@ describe('Employees module', () => {
     expect(JSON.stringify(bankAudit.map((entry) => entry.after))).not.toContain('000123456');
   });
 
+  it('rolls back archival if audit fails and keeps archived workers out of operational lists', async () => {
+    const rejectedAudit = new SequelizeEmployeeRepository({
+      append: async () => { throw new Error('Audit write failed'); },
+    });
+    await expect(rejectedAudit.setArchived(companyId, employeeId, true, actor.userId))
+      .rejects.toThrow('Audit write failed');
+    const base = '/api/v1/company/employees';
+    const employeePath = base + '/' + employeeId;
+    const employeeRequest = (path: string) => request(app).get(path).set(...auth(actor)).set(...tenant(companyId));
+    const archiveRequest = (action: string) =>
+      request(app).post(employeePath + '/' + action).set(...auth(actor)).set(...tenant(companyId));
+
+    const unchanged = await employeeRequest(employeePath).expect(200);
+    expect(unchanged.body.data.archivedAt).toBeNull();
+    const pending = await employeeRequest(employeePath + '/pending?periodStart=2026-11-01').expect(200);
+    expect(pending.body.data.pending).toEqual(expect.arrayContaining([
+      { field: 'baseSalary', affects: 'PROCESSING', blocking: true },
+    ]));
+    const first = await archiveRequest('archive').expect(200);
+    const retry = await archiveRequest('archive').expect(200);
+    expect(first.body.data.archivedAt).toEqual(expect.any(String));
+    expect(retry.body.data).toEqual(first.body.data);
+    const archived = await employeeRequest(base + '?archive=archived').expect(200);
+    expect(archived.body.data).toEqual(expect.arrayContaining([expect.objectContaining({ id: employeeId })]));
+    const operational = await employeeRequest(base).expect(200);
+    expect(operational.body.data.map((employee: { id: string }) => employee.id)).not.toContain(employeeId);
+    await archiveRequest('unarchive').expect(200);
+    const restored = await employeeRequest(employeePath).expect(200);
+    expect(restored.body.data.archivedAt).toBeNull();
+    const records = await AuditLogModel.findAll({ where: { companyId, entityId: employeeId, action: 'employee.archive' } });
+    expect(records).toHaveLength(1);
+  });
+
   it('imports per-record results and exports only permitted non-sensitive fields', async () => {
     const imported = await request(app)
       .post('/api/v1/company/employees/imports')

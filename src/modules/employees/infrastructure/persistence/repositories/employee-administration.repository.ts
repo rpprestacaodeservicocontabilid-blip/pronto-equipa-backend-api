@@ -1,18 +1,66 @@
 import { randomUUID } from 'node:crypto';
-import { Transaction } from 'sequelize';
+import { Op, Transaction } from 'sequelize';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../../../../../shared/errors/app.error';
 import { EmployeeEntity } from '../../../domain/entities/employee.entity';
 import { createEmployeeSchema } from '../../../presentation/schemas/employee.schema';
 import type { ProfileSection } from '../../../presentation/schemas/employee-administration.schema';
 import { EmployeeProfileSectionModel, EmployeeRegistrationModel, RegistrationState } from '../models/employee-administration.model';
 import { EmployeeModel } from '../models/employee.model';
-import { inTenantTransaction, SequelizeEmployeeRepository } from './sequelize-employee.repository';
+import { inTenantTransaction, readProfessionalHistory, SequelizeEmployeeRepository } from './sequelize-employee.repository';
+import { EmployeeBankAccountModel } from '../models/employee-bank-account.model';
+import { EmploymentContractModel } from '../../../../contracts/infrastructure/persistence/models/employment-contract.model';
+import { isAngolanIban } from '../../../../../shared/utils/angolan-iban';
 
 interface Actor { companyId: number; userId: number }
 const pageSize = 25;
 
 export class EmployeeAdministrationRepository {
   constructor(private readonly employees: SequelizeEmployeeRepository) {}
+
+  setArchived(actor: Actor, employeeId: string, archived: boolean) {
+    return this.employees.setArchived(actor.companyId, employeeId, archived, actor.userId);
+  }
+
+  async pending(companyId: number, employeeId: string, periodStart: string) {
+    return inTenantTransaction(companyId, async transaction => {
+      const key = { companyId, employeeId };
+      const employee = await EmployeeModel.findOne({ where: { companyId, id: employeeId }, transaction });
+      if (!employee) throw new NotFoundError('Employee');
+      const [profiles, bank, contract, history] = await Promise.all([
+        EmployeeProfileSectionModel.findAll({ where: { ...key, section: { [Op.in]: ['identification', 'tax'] } }, transaction }),
+        EmployeeBankAccountModel.findOne({ where: key, attributes: ['iban'], transaction }),
+        EmploymentContractModel.findOne({
+          where: {
+            ...key, startDate: { [Op.lte]: periodStart },
+            [Op.or]: [{ endDate: null }, { endDate: { [Op.gte]: periodStart } }],
+            status: { [Op.in]: ['ACTIVE', 'SUSPENDED', 'TERMINATED', 'EXPIRED', 'RENEWED'] },
+          },
+          attributes: ['id'], transaction,
+        }),
+        readProfessionalHistory(companyId, employeeId, periodStart, transaction),
+      ]);
+      const identification = profiles.find(row => row.section === 'identification')?.content as { entries?: { number?: string }[] } | undefined;
+      const tax = profiles.find(row => row.section === 'tax')?.content as {
+        nif?: string; socialSecurityNumber?: string;
+      } | undefined;
+      const fields = [
+        ['dateOfBirth', 'REGISTRATION', Boolean(employee.dateOfBirth)],
+        ['identification', 'REGISTRATION', Boolean(identification?.entries?.some(entry => entry.number))],
+        ['nif', 'PROCESSING', Boolean(tax?.nif)],
+        ['socialSecurityNumber', 'PROCESSING', Boolean(tax?.socialSecurityNumber)],
+        ['admissionDate', 'PROCESSING', Boolean(employee.admissionDate)],
+        ['department', 'REGISTRATION', Boolean(employee.organizationDepartmentId || employee.departmentId)],
+        ['jobFunction', 'REGISTRATION', Boolean(employee.jobFunctionId || employee.jobTitle)],
+        ['contract', 'PROCESSING', Boolean(contract)],
+        ['baseSalary', 'PROCESSING', Boolean(history.salary)],
+        ['iban', 'PAYMENT', Boolean(bank?.iban && isAngolanIban(bank.iban))],
+      ] as const;
+      return { employeeId, periodStart, pending: fields.filter(([, , present]) => !present)
+        .map(([field, affects]) => ({
+          field, affects, blocking: field === 'contract' || field === 'baseSalary' || field === 'iban',
+        })) };
+    });
+  }
 
   async profile(companyId: number, employeeId: string, section: ProfileSection) {
     return inTenantTransaction(companyId, async transaction => {

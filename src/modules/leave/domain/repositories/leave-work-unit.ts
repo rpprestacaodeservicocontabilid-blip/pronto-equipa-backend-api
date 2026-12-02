@@ -6,9 +6,8 @@ import { LeaveRequestProps } from '../aggregates/leave-request.aggregate';
  *
  * Cada método executa numa ÚNICA transacção com o contexto de
  * tenant aplicado (`set_config('app.current_tenant')` em
- * PostgreSQL) e com as contas bloqueadas (`FOR UPDATE`) sempre
- * que o saldo é validado — é isto que garante a atomicidade das
- * aprovações concorrentes (CA-009 / RNF-004).
+ * PostgreSQL). As decisões partilham o bloqueio de calendário
+ * da assiduidade e os movimentos são escritos na mesma transacção.
  *
  * Os eventos de domínio produzidos são escritos em
  * `leave_outbox` na MESMA transacção (outbox transaccional).
@@ -38,17 +37,19 @@ export interface LeaveWorkUnit {
     accountId: string;
     days: number;
     reason: string;
+    year?: number;
     referenceId?: string | null;
     actorUserId: number;
   }): Promise<{ movementId: number }>;
 
-  /** Cria o pedido em DRAFT com os períodos calculados (RF-013/017). */
+  /** Cria um rascunho ou submete o pedido na mesma transacção. */
   createRequest(input: {
     companyId: number;
     employeeId: string;
     accountId: string;
     leaveType?: string;
     reason?: string | null;
+    submit?: boolean;
     segments: Array<{ startDate: string; endDate: string; calculatedDays: number }>;
     actorUserId: number;
   }): Promise<LeaveRequestProps>;
@@ -74,7 +75,7 @@ export interface LeaveWorkUnit {
 
   /**
    * Aprova e reserva o saldo ATOMICAMENTE (RF-025 / RN-018):
-   * revalida saldo e conflitos com a conta bloqueada.
+   * revalida conflitos e regista o movimento com a conta bloqueada.
    */
   approveRequest(input: {
     companyId: number;

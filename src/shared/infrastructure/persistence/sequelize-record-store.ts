@@ -7,6 +7,10 @@ import {
   Transaction,
   WhereOptions,
   UniqueConstraintError,
+  col,
+  fn,
+  literal,
+  where,
 } from 'sequelize';
 import { sequelize } from '../../../infra/database';
 import {
@@ -73,8 +77,21 @@ export class SequelizeRecordStore<R extends { id: string }> implements RecordSto
       $gte: Op.gte,
     };
     const result: Record<string | symbol, unknown> = {};
-    for (const [key, item] of Object.entries(value))
+    for (const [key, item] of Object.entries(value)) {
+      // Sequelize 6 can emit invalid MySQL syntax for IS NULL on a dotted JSON field.
+      if (
+        /^data(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+$/.test(key) &&
+        item && typeof item === 'object' && Object.keys(item).length === 1 &&
+        (item as Record<string, unknown>).$is === null &&
+        sequelize.getDialect() === 'mysql'
+      ) {
+        const conditions = (result[Op.and] ??= []) as unknown[];
+        const path = literal(`'$${key.slice(4)}'`);
+        conditions.push(where(fn('JSON_EXTRACT', col('data'), path), { [Op.is]: null }));
+        continue;
+      }
       result[operators[key] || key] = this.filter(item);
+    }
     return result;
   }
   protected options(query: RecordQuery) {

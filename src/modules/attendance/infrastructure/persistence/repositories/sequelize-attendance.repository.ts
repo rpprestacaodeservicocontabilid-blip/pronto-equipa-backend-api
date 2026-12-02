@@ -11,6 +11,8 @@ import {
 import { EmployeeModel } from '../../../../employees/infrastructure/persistence/models/employee.model';
 import { CompanyModel } from '../../../../tenancy/infrastructure/persistence/models/company.model';
 import { OrganizationRecordModel } from '../../../../organization/infrastructure/persistence/models/organization-record.model';
+import { APPROVED_LEAVE_STATUSES } from '../../../../leave/domain/value-objects/leave-status.vo';
+import { findLeaveConflict } from '../../../../leave/infrastructure/persistence/repositories/leave-conflict-query';
 import {
   AttendanceCalculator,
   ExpectedShift,
@@ -267,11 +269,22 @@ export class SequelizeAttendanceRepository {
         transaction,
       );
       const policy = await this.getPolicy(companyId, transaction);
-      const result = this.calculator.calculate(effectiveRecords.map(mapPunch), shift, {
+      const leaveRequestId = await this.approvedLeaveOn(companyId, employeeId, workDate, transaction);
+      const calculated = this.calculator.calculate(effectiveRecords.map(mapPunch), leaveRequestId ? null : shift, {
         lateMinutes: policy.lateToleranceMinutes,
         earlyDepartureMinutes: policy.earlyDepartureToleranceMinutes,
         version: policy.version,
       });
+      const registered = calculated.occurrences.some(item => item.type === 'ABSENCE_UNCLASSIFIED')
+        ? await AttendanceEntityModel.findOne({
+            where: { companyId, employeeId, type: 'ABSENCE', status: 'APPROVED',
+              periodStart: { [Op.lte]: workDate }, periodEnd: { [Op.gte]: workDate } },
+            attributes: ['id'], order: [['id', 'ASC']], transaction,
+          }) : null;
+      const result = { ...calculated,
+        status: leaveRequestId && !effectiveRecords.length ? 'LEAVE' : calculated.status,
+        occurrences: calculated.occurrences.map(item => registered && item.type === 'ABSENCE_UNCLASSIFIED'
+          ? { ...item, status: 'CLASSIFIED', data: { ...item.data, absenceId: registered.id } } : item) };
       const existing = await AttendanceEntityModel.findOne({
         where: { companyId, type: 'DAY', employeeId, workDate },
         transaction,
@@ -284,6 +297,7 @@ export class SequelizeAttendanceRepository {
               data: {
                 ...existing.data,
                 ...result,
+                leaveRequestId,
                 recalculationNeeded: false,
                 scheduleId,
                 policyVersion: policy.version,
@@ -310,6 +324,7 @@ export class SequelizeAttendanceRepository {
               uniqueDayKey: `${employeeId}:${workDate}`,
               data: {
                 ...result,
+                leaveRequestId,
                 recalculationNeeded: false,
                 scheduleId,
                 policyVersion: policy.version,
@@ -338,7 +353,7 @@ export class SequelizeAttendanceRepository {
           unmatched.delete(occurrence.type);
           await previous.update(
             {
-              status: previous.status === 'PENDING' ? occurrence.status : previous.status,
+              status: ['PENDING', 'SUPERSEDED'].includes(previous.status) ? occurrence.status : previous.status,
               version: previous.version + 1,
               data: {
                 ...previous.data,
@@ -443,6 +458,7 @@ export class SequelizeAttendanceRepository {
     evidence?: string,
   ) {
     return withTenant(companyId, async (transaction) => {
+      await this.lockCompany(companyId, transaction);
       const occurrence = await this.requireEntity(
         companyId,
         occurrenceId,
@@ -451,6 +467,7 @@ export class SequelizeAttendanceRepository {
       );
       if (occurrence.status !== 'PENDING')
         throw new ConflictError('Only pending occurrences can be justified.');
+      await this.assertAbsenceOutsideLeave(occurrence, transaction);
       const row = await AttendanceEntityModel.create(
         {
           id: randomUUID(),
@@ -500,6 +517,10 @@ export class SequelizeAttendanceRepository {
       if (policy.separationOfDuties && justification.createdBy === actorUserId) {
         throw new ForbiddenError('A user cannot decide their own attendance justification.');
       }
+      const occurrence = await this.requireEntity(
+        companyId, justification.parentId!, 'OCCURRENCE', transaction,
+      );
+      if (decision !== 'REJECTED') await this.assertAbsenceOutsideLeave(occurrence, transaction);
       await justification.update(
         {
           status: decision,
@@ -514,12 +535,6 @@ export class SequelizeAttendanceRepository {
           updatedAt: now(),
         },
         { transaction },
-      );
-      const occurrence = await this.requireEntity(
-        companyId,
-        justification.parentId!,
-        'OCCURRENCE',
-        transaction,
       );
       await occurrence.update(
         {
@@ -1512,6 +1527,17 @@ export class SequelizeAttendanceRepository {
       ...(sequelize.getDialect() === 'sqlite' ? {} : { lock: transaction.LOCK.UPDATE }),
     });
     if (!company) throw new NotFoundError('Company');
+  }
+
+  private approvedLeaveOn(companyId: number, employeeId: string, date: string, transaction: Transaction) {
+    return findLeaveConflict({ companyId, employeeId, startDate: date, endDate: date,
+      statuses: APPROVED_LEAVE_STATUSES, transaction });
+  }
+
+  private async assertAbsenceOutsideLeave(occurrence: Entity, transaction: Transaction) {
+    if (occurrence.data.occurrenceType !== 'ABSENCE_UNCLASSIFIED' || !occurrence.employeeId || !occurrence.workDate) return;
+    if (await this.approvedLeaveOn(occurrence.companyId, occurrence.employeeId, occurrence.workDate, transaction))
+      throw new ConflictError('An absence cannot be registered on approved leave.');
   }
 
   private async writeEvent(

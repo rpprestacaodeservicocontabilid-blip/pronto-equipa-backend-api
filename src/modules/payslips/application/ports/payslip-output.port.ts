@@ -3,23 +3,12 @@ export interface PayslipDocumentStorage {
   read(key: string): Promise<Buffer>;
   remove(key: string): Promise<void>;
 }
-export type RenderSnapshot = {
-  employer: { name: string; taxId: string; address?: string | null };
-  employee: {
-    fullName: string;
-    employeeCode: string;
-    taxId?: string | null;
-    department?: string | null;
-    jobTitle?: string | null;
-  };
-  period: { startDate: string; endDate: string };
+import type { PayslipSnapshot } from '../../domain/payslips.contracts';
+
+export type RenderSnapshot = Omit<PayslipSnapshot, 'tenantId' | 'employeeId' | 'payrollRunId' | 'payrollResultId' |
+  'payrollSnapshotHash' | 'engineVersion' | 'legalRuleSetVersion' | 'employerCosts' | 'earnings' | 'deductions'> & {
   earnings: Array<{ code: string; description: string; amount: string }>;
   deductions: Array<{ code: string; description: string; amount: string }>;
-  grossAmount: string;
-  totalDeductions: string;
-  netAmount: string;
-  employerCostsAmount: string;
-  currency: string;
   payslipNumber: string;
   issuedAt: string;
   verificationCode: string;

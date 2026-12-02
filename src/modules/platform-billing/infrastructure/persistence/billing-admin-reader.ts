@@ -96,7 +96,7 @@ export class BillingAdminReader {
     return CompanyModel.findAll({
       attributes: ['id', 'name', 'nif'],
       where: {
-        ...(companyId ? { id: companyId } : {}),
+        ...(companyId ? { id: companyId } : { isDemo: false }),
         ...(search ? { [Op.or]: [
           where(fn('replace', fn('lower', col('name')), search.toLowerCase(), ''), { [Op.ne]: fn('lower', col('name')) }),
           where(fn('replace', fn('lower', col('nif')), search.toLowerCase(), ''), { [Op.ne]: fn('lower', col('nif')) }),

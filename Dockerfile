@@ -2,13 +2,31 @@
 
 ARG NODE_IMAGE=node:22-bookworm-slim
 
+FROM maven:3.9-eclipse-temurin-17 AS bai-renderer
+WORKDIR /renderer
+COPY resources/bai/renderer/pom.xml ./
+COPY resources/bai/renderer/src ./src
+RUN --mount=type=cache,target=/root/.m2,sharing=locked \
+    for attempt in 1 2 3; do \
+      mvn --update-snapshots --batch-mode --no-transfer-progress verify && exit 0; \
+      [ "$attempt" -lt 3 ] || exit 1; \
+    done
+
+FROM ${NODE_IMAGE} AS runtime
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y dumb-init openjdk-17-jre-headless \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=bai-renderer /renderer/target/bai-renderer.jar /opt/prontoequipas/bai-renderer.jar
+
 FROM ${NODE_IMAGE} AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
-FROM dependencies AS development
+FROM runtime AS development
 ENV NODE_ENV=development
+COPY --from=dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --chown=node:node . .
 USER node
 EXPOSE 3333
@@ -27,17 +45,17 @@ CMD ["./node_modules/.bin/sequelize-cli", "db:migrate", "--config", "src/config/
 FROM dependencies AS production-dependencies
 RUN npm prune --omit=dev && npm cache clean --force
 
-FROM ${NODE_IMAGE} AS production
+FROM runtime AS production
 ENV NODE_ENV=production \
     PORT=3333 \
     HOST=0.0.0.0
 WORKDIR /app
-RUN apt-get update \
-    && apt-get install --no-install-recommends -y dumb-init \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=production-dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=build --chown=node:node /app/package.json ./package.json
+COPY --from=build --chown=node:node /app/resources/irt ./resources/irt
+COPY --from=build --chown=node:node /app/resources/bai/PagamentosEmMassaTemplate.xls ./resources/bai/PagamentosEmMassaTemplate.xls
+COPY --from=build --chown=node:node /app/resources/declarations ./resources/declarations
 COPY --chown=node:node scripts/docker-entrypoint.cjs ./scripts/docker-entrypoint.cjs
 RUN install -d -o node -g node /app/storage
 USER node

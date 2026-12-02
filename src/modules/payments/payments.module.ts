@@ -8,10 +8,14 @@ import { createPaymentsRoutes } from './presentation/routes/payments.routes';
 import { PaymentProviderPort } from './application/ports/payment-provider.port';
 import { PreparedPayrollInstructionsHandler } from './application/handlers/prepared-payroll-instructions.handler';
 import { PaymentsOutboxRuntime } from './infrastructure/jobs/payments-outbox.runtime';
+import { createRecordedPaymentRoutes } from './presentation/routes/recorded-payments.routes';
+import { RecordedPayrollPayments } from './infrastructure/persistence/repositories/recorded-payroll-payments';
+import type { TransactionalAuditPort } from '../audit/application/ports/audit-engine.ports';
 
 export interface PaymentsModuleOptions {
   requirePermission: (permission: string) => RequestHandler;
   audit: AuditRecorderPort;
+  transactionalAudit?: TransactionalAuditPort;
   /** Only real bank or payment adapters should be injected here. */
   providerAdapters?: readonly PaymentProviderPort[];
 }
@@ -26,9 +30,11 @@ export function createPaymentsModule(options: PaymentsModuleOptions) {
   const controller = new PaymentsController(service);
   const preparedPayrollInstructionsHandler = new PreparedPayrollInstructionsHandler(service);
   const outboxRuntime = new PaymentsOutboxRuntime(preparedPayrollInstructionsHandler);
+  const routes = createPaymentsRoutes(controller, options.requirePermission);
+  routes.use('/recorded', createRecordedPaymentRoutes(new RecordedPayrollPayments(undefined, options.transactionalAudit), options.requirePermission));
 
   return {
-    routes: createPaymentsRoutes(controller, options.requirePermission),
+    routes,
     service,
     preparedPayrollInstructionsHandler,
     outboxRuntime,

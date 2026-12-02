@@ -5,6 +5,7 @@ import { PAYROLL_ENGINE_VERSION, PayrollEngineInput, PayrollEngineResult, Payrol
 import { PayrollEngineError } from '../../../payroll-engine/domain/errors/payroll-engine.error';
 import { hashCalculationInput } from '../../../payroll-engine/domain/services/hash.service';
 import { Money } from '../../../payroll-engine/domain/value-objects/money.vo';
+import { AO_2026_ENGINE } from '../../../payroll-engine/domain/rules/ao-2026';
 import { LegalRuleSetInput, validateLegalRuleSet } from '../../domain/legal-rule-set';
 import { LegalRulesRepositoryPort } from '../ports/legal-rules.repository.port';
 
@@ -40,7 +41,8 @@ export async function compareLegalImpact(repository: LegalRulesRepositoryPort, i
     };
     const snapshot: Omit<PayrollEngineInput, 'inputHash' | 'calculationInputHash'> = {
       tenantId: version.companyId ?? 1, employeeId: 'legal-impact-fixture', payrollRunId: 'legal-impact-simulation',
-      currency: 'AOA', engineVersion: PAYROLL_ENGINE_VERSION, period, legalRules: rules,
+      currency: 'AOA', engineVersion: rules.payrollProfile ?? PAYROLL_ENGINE_VERSION, period, legalRules: rules,
+      simulation: true, ...(rules.payrollProfile === AO_2026_ENGINE ? { regime: 'GENERAL' as const } : {}),
       segments: [{ ...period, baseSalary: amount, components: [] }],
     };
     const inputHash = hashCalculationInput(snapshot);
@@ -53,7 +55,7 @@ export async function compareLegalImpact(repository: LegalRulesRepositoryPort, i
     }
   };
   return {
-    engineVersion: PAYROLL_ENGINE_VERSION, currency: 'AOA' as const,
+    engineVersion: proposal.rules.payrollProfile ?? PAYROLL_ENGINE_VERSION, currency: 'AOA' as const, simulation: true,
     rows: input.salaries.map(amount => {
       const before = scenario(baseline, input.baselineMonth, amount);
       const after = scenario(proposal, input.proposalMonth, amount);

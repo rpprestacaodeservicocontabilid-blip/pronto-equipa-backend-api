@@ -6,6 +6,7 @@ import {
   adjustBalanceSchema,
   approveLeaveSchema,
   balancesQuerySchema,
+  balanceQuerySchema,
   calendarQuerySchema,
   completeLeaveSchema,
   conflictQuerySchema,
@@ -21,6 +22,7 @@ import {
   rescheduleLeaveSchema,
   returnLeaveSchema,
   submitLeaveSchema,
+  suggestDaysQuerySchema,
   takenDaysQuerySchema,
   updateLeaveRequestSchema,
   versionOnlySchema,
@@ -62,6 +64,7 @@ export const createLeaveRoutes = (
   requirePermission: (permission: string) => Middleware,
 ): Router => {
   const router = Router();
+  const requireSubmit = requirePermission('leave.requests.submit');
 
   // ----------------------------------------------------------
   // Contas, direitos e saldos
@@ -83,6 +86,7 @@ export const createLeaveRoutes = (
     '/accounts/:id/balance',
     requirePermission('leave.accounts.read'),
     validateId,
+    validate('query', balanceQuerySchema),
     (req, res) => controller.getBalance(req, res),
   );
   router.get(
@@ -137,7 +141,13 @@ export const createLeaveRoutes = (
     '/requests',
     requirePermission('leave.requests.create'),
     validate('body', createLeaveRequestSchema),
+    (req, res, next) => req.body.submit ? requireSubmit(req, res, next) : next(),
     (req, res) => controller.createRequest(req, res),
+  );
+  router.get('/requests/suggest-days',
+    requirePermission('leave.requests.create'),
+    validate('query', suggestDaysQuerySchema),
+    (req, res) => controller.suggestDays(req, res),
   );
   router.get(
     '/requests/:id/history',

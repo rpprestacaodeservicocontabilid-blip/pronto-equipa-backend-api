@@ -33,6 +33,7 @@ export const createDocumentsRoutes = (c: DocumentsController, guard: Guard) => {
   r.post('/uploads/:id/complete', guard(P.upload), id, endpoint(c.complete.bind(c)));
   r.delete('/uploads/:id', guard(P.upload), id, endpoint(c.abort.bind(c)));
   r.get('/', guard(P.read), guard(P.sensitive), endpoint(c.list.bind(c)));
+  r.get('/validity/identifications', guard('employees.identifications.read'), endpoint(c.identificationAlerts.bind(c)));
   r.get('/categories', guard(P.read), endpoint(c.categories.bind(c)));
   r.post('/categories', guard(P.categories), endpoint(c.categories.bind(c)));
   r.get('/storage/usage', guard(P.storage), endpoint(c.usage.bind(c)));
@@ -44,6 +45,8 @@ export const createDocumentsRoutes = (c: DocumentsController, guard: Guard) => {
   r.get('/:id/versions', guard(P.versionRead), guard(P.sensitive), id, endpoint(c.versions.bind(c)));
   r.post('/:id/versions', guard(P.versionCreate), guard(P.sensitive), id, endpoint(c.createVersion.bind(c)));
   r.get('/:id/download', guard(P.download), guard(P.sensitive), id, endpoint(c.download.bind(c)));
+  r.get('/:id/versions/:versionId/download', guard(P.download), guard(P.versionRead), guard(P.sensitive),
+    id, endpoint(c.download.bind(c)));
   r.get('/:id/preview', guard(P.preview), guard(P.sensitive), id, endpoint(c.preview.bind(c)));
   r.post('/:id/archive', guard(P.archive), guard(P.sensitive), id, endpoint(c.archive.bind(c)));
   r.post('/:id/restore', guard(P.restore), guard(P.sensitive), id, endpoint(c.restore.bind(c)));

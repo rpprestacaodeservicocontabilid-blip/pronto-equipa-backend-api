@@ -1,12 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import type { TransactionalAuditPort } from '../../../../audit/application/ports/audit-engine.ports';
 import { withRecordTransaction } from '../../../../../shared/infrastructure/persistence/sequelize-record-store';
 import { Op, QueryTypes, Transaction, UniqueConstraintError } from 'sequelize';
 import { sequelize } from '../../../../../infra/database';
+import { businessDate } from '../../../../../shared/utils/business-date';
 import { ConflictError, ForbiddenError, ValidationError } from '../../../../../shared/errors/app.error';
 import { EmployeeEntity } from '../../../domain/entities/employee.entity';
 import { EmployeeStatus } from '../../../domain/value-objects/employee-status.vo';
 import {
   EmployeeListQuery,
+  EmployeeProfessionalChange,
   EmployeeProfessionalHistory,
   EmployeeRepository,
   EmployeeSnapshot,
@@ -15,6 +18,8 @@ import {
 import { EmployeeModel } from '../models/employee.model';
 import { EmployeeProfessionalHistoryModel } from '../models/employee-professional-history.model';
 import { EmployeeStatusHistoryModel } from '../models/employee-status-history.model';
+import { OrganizationRecordModel } from '../../../../organization/infrastructure/persistence/models/organization-record.model';
+import { employeeStructureTypes, EmployeeStructure } from '../../../domain/value-objects/employee-structure';
 
 type EmployeeRow = EmployeeModel;
 
@@ -36,6 +41,13 @@ const mapEmployee = (row: EmployeeRow): EmployeeEntity =>
     phone: row.phone,
     admissionDate: dateOnly(row.admissionDate),
     departmentId: row.departmentId,
+    organizationDepartmentId: row.organizationDepartmentId,
+    jobFunctionId: row.jobFunctionId,
+    costCenterId: row.costCenterId,
+    workEstablishmentId: row.workEstablishmentId,
+    archivedAt: row.archivedAt,
+    terminationDate: row.terminationDate ? dateOnly(row.terminationDate) : null,
+    normalAbsenceDayMinutes: row.normalAbsenceDayMinutes,
     jobTitle: row.jobTitle,
     jobCategory: row.jobCategory,
     status: row.status,
@@ -62,6 +74,8 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
 
   async create(employee: EmployeeEntity, actorUserId: number, outerTransaction?: Transaction): Promise<EmployeeEntity> {
     const persist = async (transaction: Transaction) => {
+      await this.validateStructure(employee.companyId, employee, dateOnly(employee.admissionDate), transaction);
+      this.validateSalary(employee.baseSalary);
       const duplicate = await EmployeeModel.findOne({
         where: {
           companyId: employee.companyId,
@@ -89,6 +103,11 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
             phone: employee.phone,
             admissionDate: employee.admissionDate,
             departmentId: employee.departmentId,
+            organizationDepartmentId: employee.organizationDepartmentId,
+            jobFunctionId: employee.jobFunctionId,
+            costCenterId: employee.costCenterId,
+            workEstablishmentId: employee.workEstablishmentId,
+            normalAbsenceDayMinutes: employee.normalAbsenceDayMinutes,
             jobTitle: employee.jobTitle,
             jobCategory: employee.jobCategory,
             status: 'ACTIVE',
@@ -125,6 +144,11 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
           companyId: employee.companyId,
           employeeId: employee.id,
           departmentId: employee.departmentId,
+            organizationDepartmentId: employee.organizationDepartmentId,
+            jobFunctionId: employee.jobFunctionId,
+            costCenterId: employee.costCenterId,
+            workEstablishmentId: employee.workEstablishmentId,
+          baseSalary: employee.baseSalary,
           jobTitle: employee.jobTitle,
           jobCategory: employee.jobCategory,
           effectiveFrom: employee.admissionDate,
@@ -154,6 +178,8 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
   async list(companyId: number, query: EmployeeListQuery) {
     return inTenantTransaction(companyId, async (transaction) => {
       const where: Record<string | symbol, unknown> = { companyId };
+      if (query.archive !== 'all')
+        where.archivedAt = query.archive === 'archived' ? { [Op.ne]: null } : null;
       if (query.status) where.status = query.status;
       if (query.departmentId) where.departmentId = query.departmentId;
       if (query.admittedFrom || query.admittedTo) {
@@ -203,7 +229,7 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
     changes: Partial<
       Pick<
         EmployeeEntity,
-        'firstName' | 'lastName' | 'dateOfBirth' | 'nationality' | 'email' | 'phone'
+        'firstName' | 'lastName' | 'dateOfBirth' | 'nationality' | 'email' | 'phone' | 'normalAbsenceDayMinutes'
       >
     >,
     _actorUserId: number,
@@ -219,10 +245,12 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
       row.set({
         firstName: changes.firstName ?? row.firstName,
         lastName: changes.lastName ?? row.lastName,
-        dateOfBirth: changes.dateOfBirth ?? row.dateOfBirth,
-        nationality: changes.nationality ?? row.nationality,
-        email: changes.email ?? row.email,
-        phone: changes.phone ?? row.phone,
+        dateOfBirth: changes.dateOfBirth === undefined ? row.dateOfBirth : changes.dateOfBirth,
+        nationality: changes.nationality === undefined ? row.nationality : changes.nationality,
+        email: changes.email === undefined ? row.email : changes.email,
+        phone: changes.phone === undefined ? row.phone : changes.phone,
+        normalAbsenceDayMinutes: changes.normalAbsenceDayMinutes === undefined
+          ? row.normalAbsenceDayMinutes : changes.normalAbsenceDayMinutes,
         updatedAt: new Date(),
       });
       await row.save({ transaction });
@@ -263,7 +291,7 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
       if (input.effectiveAt < asUtcDate(row.admissionDate)) {
         throw new ValidationError('Status effective date cannot precede the admission date.');
       }
-      if (input.effectiveAt > new Date(new Date().toISOString().slice(0, 10))) {
+      if (input.effectiveAt > new Date(businessDate())) {
         throw new ValidationError('Future-dated status changes are not supported.');
       }
       if (to.value === 'TERMINATED' && !input.terminationReason?.trim()) {
@@ -329,16 +357,7 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
     });
   }
 
-  async transfer(input: {
-    companyId: number;
-    employeeId: string;
-    departmentId: number | null;
-    jobTitle: string | null;
-    jobCategory: string | null;
-    effectiveFrom: Date;
-    reason: string;
-    actorUserId: number;
-  }): Promise<EmployeeProfessionalHistory | null> {
+  async transfer(input: EmployeeProfessionalChange): Promise<EmployeeProfessionalHistory | null> {
     return inTenantTransaction(input.companyId, async (transaction) => {
       const row = await EmployeeModel.findOne({
         where: { id: input.employeeId, companyId: input.companyId },
@@ -346,15 +365,28 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
         lock: transaction.LOCK.UPDATE,
       });
       if (!row) return null;
-      if (row.status === 'TERMINATED') {
-        throw new ValidationError('A terminated employee cannot be transferred.');
+      if (row.status === 'TERMINATED' || row.archivedAt) {
+        throw new ValidationError('A terminated or archived employee cannot be transferred.');
       }
       if (input.effectiveFrom < asUtcDate(row.admissionDate)) {
         throw new ValidationError('Professional effective date cannot precede the admission date.');
       }
-      if (input.effectiveFrom > new Date(new Date().toISOString().slice(0, 10))) {
+      if (input.effectiveFrom > new Date(businessDate())) {
         throw new ValidationError('Future-dated professional changes are not supported.');
       }
+      if (!input.reason.trim()) throw new ValidationError('A reason is required.');
+      this.validateSalary(input.baseSalary);
+      await this.validateStructure(input.companyId, input, dateOnly(input.effectiveFrom), transaction);
+      const keep = <T>(value: T | undefined, previous: T) => value === undefined ? previous : value;
+      const terms = {
+        departmentId: keep(input.departmentId, row.departmentId),
+        jobTitle: keep(input.jobTitle, row.jobTitle),
+        jobCategory: keep(input.jobCategory, row.jobCategory),
+        organizationDepartmentId: keep(input.organizationDepartmentId, row.organizationDepartmentId),
+        jobFunctionId: keep(input.jobFunctionId, row.jobFunctionId),
+        costCenterId: keep(input.costCenterId, row.costCenterId),
+        workEstablishmentId: keep(input.workEstablishmentId, row.workEstablishmentId),
+      };
 
       const current = await EmployeeProfessionalHistoryModel.findOne({
         where: {
@@ -362,25 +394,26 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
           employeeId: input.employeeId,
           effectiveTo: null,
         },
+        order: professionalHistoryOrder,
         transaction,
         lock: transaction.LOCK.UPDATE,
       });
       const currentFrom = current ? asUtcDate(current.effectiveFrom) : null;
-      if (!current || (currentFrom && input.effectiveFrom <= currentFrom)) {
+      if (!current || (currentFrom && input.effectiveFrom < currentFrom)) {
         throw new ValidationError('Professional history periods cannot overlap or be backdated.');
       }
 
       const now = new Date();
-      current.effectiveTo = new Date(input.effectiveFrom.getTime() - 24 * 60 * 60 * 1000);
+      current.effectiveTo = currentFrom?.getTime() === input.effectiveFrom.getTime()
+        ? input.effectiveFrom : new Date(input.effectiveFrom.getTime() - 24 * 60 * 60 * 1000);
       await current.save({ transaction });
 
       const history = await EmployeeProfessionalHistoryModel.create(
         {
           companyId: input.companyId,
           employeeId: input.employeeId,
-          departmentId: input.departmentId,
-          jobTitle: input.jobTitle,
-          jobCategory: input.jobCategory,
+          ...terms,
+          baseSalary: input.baseSalary ?? null,
           effectiveFrom: input.effectiveFrom,
           effectiveTo: null,
           reason: input.reason.trim(),
@@ -390,9 +423,7 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
         { transaction },
       );
       row.set({
-        departmentId: input.departmentId,
-        jobTitle: input.jobTitle,
-        jobCategory: input.jobCategory,
+        ...terms,
         updatedAt: now,
       });
       await row.save({ transaction });
@@ -412,7 +443,7 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
 
       const professionalRows = await EmployeeProfessionalHistoryModel.findAll({
         where: { companyId, employeeId },
-        order: [['effectiveFrom', 'DESC']],
+        order: professionalHistoryOrder,
         transaction,
       });
       const statusRows = await EmployeeStatusHistoryModel.findAll({
@@ -453,7 +484,7 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
             effectiveFrom: { [Op.lte]: referenceDate },
             [Op.or]: [{ effectiveTo: null }, { effectiveTo: { [Op.gte]: referenceDate } }],
           },
-          order: [['effectiveFrom', 'DESC']],
+          order: professionalHistoryOrder,
           transaction,
         }),
         EmployeeStatusHistoryModel.findOne({
@@ -492,6 +523,11 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
       companyId: row.companyId,
       employeeId: row.employeeId,
       departmentId: row.departmentId,
+      organizationDepartmentId: row.organizationDepartmentId,
+      jobFunctionId: row.jobFunctionId,
+      costCenterId: row.costCenterId,
+      workEstablishmentId: row.workEstablishmentId,
+      baseSalary: row.baseSalary,
       jobTitle: row.jobTitle,
       jobCategory: row.jobCategory,
       effectiveFrom: row.effectiveFrom,
@@ -514,4 +550,60 @@ export class SequelizeEmployeeRepository implements EmployeeRepository {
       createdAt: row.createdAt,
     };
   }
+
+  async setArchived(companyId: number, employeeId: string, archived: boolean, actorUserId: number) {
+    return inTenantTransaction(companyId, async transaction => {
+      const employee = await EmployeeModel.findOne({
+        where: { companyId, id: employeeId }, transaction, lock: transaction.LOCK.UPDATE,
+      });
+      if (!employee) return null;
+      if (Boolean(employee.archivedAt) !== archived) {
+        const now = new Date();
+        const before = employee.archivedAt?.toISOString() ?? null;
+        const archivedAt = archived ? now : null;
+        await employee.update({ archivedAt }, { transaction });
+        const action = archived ? 'employee.archive' : 'employee.unarchive';
+        await withRecordTransaction(transaction, companyId, context => this.audit.append({
+          eventId: randomUUID(), eventType: action, action, module: 'employees', sourceId: 'employees',
+          category: 'ACTIVITY', severity: 'MEDIUM', scope: 'TENANT', tenantId: String(companyId),
+          resource: { resourceType: 'employee', resourceId: employeeId },
+          actor: { actorType: 'USER', actorId: String(actorUserId) },
+          changes: [{ field: 'archivedAt', before, after: archivedAt?.toISOString() ?? null }],
+          outcome: 'SUCCESS', occurredAt: now.toISOString(),
+        }, context));
+      }
+      return { id: employee.id, archivedAt: employee.archivedAt };
+    });
+  }
+
+  private validateSalary(amount: string | null | undefined) {
+    if (amount != null && !/^(0|[1-9]\d{0,11})(?:\.\d{1,2})?$/.test(amount))
+      throw new ValidationError('Base salary must have at most 12 integer and 2 decimal digits.');
+  }
+
+  private async validateStructure(companyId: number, input: EmployeeStructure, effectiveAt: string, transaction: Transaction) {
+    for (const [field, type] of Object.entries(employeeStructureTypes)) {
+      const id = input[field as keyof EmployeeStructure];
+      if (id == null) continue;
+      const record = await OrganizationRecordModel.findOne({
+        where: { id, companyId, type, status: 'ACTIVE' }, transaction,
+      });
+      if (!record || (record.effectiveFrom && record.effectiveFrom > effectiveAt) ||
+          (record.effectiveTo && record.effectiveTo < effectiveAt))
+        throw new ValidationError(`Invalid company structure reference: ${field}.`);
+    }
+  }
+}
+
+const professionalHistoryOrder: [string, 'DESC'][] = [['effectiveFrom', 'DESC'], ['createdAt', 'DESC'], ['id', 'DESC']];
+
+export async function readProfessionalHistory(companyId: number, employeeId: string, asOf: string, transaction: Transaction) {
+  const where = { companyId, employeeId, effectiveFrom: { [Op.lte]: asUtcDate(asOf) } };
+  const [professional, salary] = await Promise.all([
+    EmployeeProfessionalHistoryModel.findOne({ where, order: professionalHistoryOrder, transaction }),
+    EmployeeProfessionalHistoryModel.findOne({
+      where: { ...where, baseSalary: { [Op.ne]: null } }, order: professionalHistoryOrder, transaction,
+    }),
+  ]);
+  return { professional, salary };
 }

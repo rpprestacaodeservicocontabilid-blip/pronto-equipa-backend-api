@@ -17,13 +17,14 @@ export class RepaymentPlanGenerator {
     firstDueDate: string;
     frequency: 'MONTHLY' | 'BIWEEKLY' | 'WEEKLY';
     annualInterestBps: number;
+    fixedInstallmentAmount?: string | null;
   }): RepaymentInstallment[] {
     if (
       !Number.isInteger(input.installmentCount) ||
       input.installmentCount < 1 ||
-      input.installmentCount > 120
+      input.installmentCount > 240
     ) {
-      throw new ValidationError('Installment count must be between 1 and 120.');
+      throw new ValidationError('Installment count must be between 1 and 240.');
     }
     const firstDate = new Date(`${input.firstDueDate}T00:00:00.000Z`);
     if (
@@ -43,19 +44,29 @@ export class RepaymentPlanGenerator {
     if (principal.cents === 0n) throw new ValidationError('Principal must be greater than zero.');
 
     const rate = BigInt(input.annualInterestBps);
+    const fixed = input.fixedInstallmentAmount == null ? null : Money.create(input.fixedInstallmentAmount, input.currency).cents;
+    if (fixed !== null && (fixed <= 0n || rate !== 0n || input.frequency !== 'MONTHLY'))
+      throw new ValidationError('A prestação fixa deve ser positiva e aplica-se ao plano mensal sem juros.');
+    if (fixed !== null && fixed * 240n < principal.cents)
+      throw new ValidationError('A prestação fixa não liquida o empréstimo dentro de 240 meses.');
     const totalInterest =
       (principal.cents * rate * BigInt(input.installmentCount) + 60_000n) / 120_000n;
-    const basePrincipal = principal.cents / BigInt(input.installmentCount);
-    const baseInterest = totalInterest / BigInt(input.installmentCount);
-    let principalAllocated = 0n;
-    let interestAllocated = 0n;
+    const count = BigInt(input.installmentCount);
+    const rounded = (total: bigint) => (total * 2n + count) / (2n * count);
+    const step = fixed ?? rounded(principal.cents);
+    const target = fixed !== null ? Math.min(240, Number((principal.cents + fixed - 1n) / fixed)) :
+      step === 0n ? 1 : input.installmentCount;
+    const installments: RepaymentInstallment[] = [];
+    let principalLeft = principal.cents;
+    let interestLeft = totalInterest;
 
-    return Array.from({ length: input.installmentCount }, (_, index) => {
-      const last = index === input.installmentCount - 1;
-      const principalDue = last ? principal.cents - principalAllocated : basePrincipal;
-      const interestDue = last ? totalInterest - interestAllocated : baseInterest;
-      principalAllocated += principalDue;
-      interestAllocated += interestDue;
+    for (let index = 0; index < target && (principalLeft > 0n || interestLeft > 0n); index++) {
+      const last = index === target - 1;
+      const principalDue = last || step > principalLeft ? principalLeft : step;
+      const baseInterest = rounded(totalInterest);
+      const interestDue = last || baseInterest > interestLeft ? interestLeft : baseInterest;
+      principalLeft -= principalDue;
+      interestLeft -= interestDue;
 
       const dueDate = new Date(firstDate);
       if (input.frequency === 'MONTHLY') {
@@ -73,13 +84,14 @@ export class RepaymentPlanGenerator {
       }
       const money = (cents: bigint): string => Money.fromCents(cents, input.currency).toString();
 
-      return {
+      installments.push({
         number: index + 1,
         dueDate: dueDate.toISOString().slice(0, 10),
         principalDue: money(principalDue),
         interestDue: money(interestDue),
         totalDue: money(principalDue + interestDue),
-      };
-    });
+      });
+    }
+    return installments;
   }
 }

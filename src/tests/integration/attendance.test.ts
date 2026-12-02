@@ -3,6 +3,9 @@ import request from 'supertest';
 import { app } from '../../main/app';
 import { sequelize } from '../../infra/database';
 import { AttendanceRecordModel } from '../../modules/attendance/infrastructure/persistence/models/attendance-record.model';
+import { readMonthlyAbsencePlan, withAbsenceTenant } from '../../modules/attendance/infrastructure/persistence/repositories/sequelize-absence.repository';
+import { EmploymentContractModel } from '../../modules/contracts/infrastructure/persistence/models/employment-contract.model';
+import { OrganizationRecordModel } from '../../modules/organization/infrastructure/persistence/models/organization-record.model';
 import { CompanyMemberModel } from '../../modules/tenancy/infrastructure/persistence/models/company-member.model';
 import { EmployeeModel } from '../../modules/employees/infrastructure/persistence/models/employee.model';
 import { PermissionModel } from '../../modules/user/infrastructure/persistence/models/permission.model';
@@ -59,6 +62,16 @@ describe('Attendance module', () => {
       'attendance.periods.close',
       'attendance.imports.create',
       'attendance.reports.read',
+      'attendance.absences.read',
+      'attendance.absences.manage',
+      'attendance.absences.decide',
+      'attendance.absences.confer',
+      'leave.requests.create',
+      'leave.requests.submit',
+      'leave.requests.approve',
+      'leave.requests.reject',
+      'leave.requests.cancel',
+      'leave.accounts.read',
     ];
     const permissions = await PermissionModel.findAll({ where: { name: permissionNames } });
     await RolePermissionModel.bulkCreate(
@@ -303,6 +316,120 @@ describe('Attendance module', () => {
       .set(...tenant(companyId));
     expect(report.status).toBe(200);
     expect(report.body.data.dayCount).toBe(1);
+  });
+
+  it('checks inclusive leave conflicts and annual balances through the API', async () => {
+    await EmploymentContractModel.create({
+      id: randomUUID(), companyId, employeeId, contractNumber: 'LEAVE-01', typeCode: 'PERMANENT',
+      startDate: '2026-01-01', endDate: null, currency: 'AOA', salaryAmount: null, status: 'ACTIVE',
+      terms: {}, version: 1, legalRuleVersionId: null,
+    });
+    const calendarId = randomUUID();
+    const scheduleId = randomUUID();
+    const org = { companyId, name: 'Leave test', status: 'ACTIVE' as const, parentId: null, relatedId: null,
+      employeeId: null, percentage: null, effectiveFrom: '2026-01-01', effectiveTo: null, version: 1 };
+    await OrganizationRecordModel.bulkCreate([
+      { ...org, id: calendarId, type: 'WORK_CALENDAR', code: 'LEAVE-CALENDAR',
+        data: { workingWeekdays: [1, 2, 3, 4, 5] } },
+      { ...org, id: randomUUID(), type: 'CALENDAR_EXCEPTION', code: 'LEAVE-HOLIDAY', parentId: calendarId,
+        effectiveFrom: '2027-01-01', data: { dayType: 'HOLIDAY' } },
+      { ...org, id: scheduleId, type: 'WORK_SCHEDULE', code: 'LEAVE-SCHEDULE',
+        data: { shifts: [{ weekday: 1, startTime: '08:00', endTime: '16:00' }] } },
+      { ...org, id: randomUUID(), type: 'SCHEDULE_ASSIGNMENT', code: 'LEAVE-SHIFT', relatedId: scheduleId,
+        data: { targetType: 'EMPLOYEE', targetId: employeeId } },
+    ]);
+    const startDate = '2026-12-28';
+    const endDate = '2027-01-03';
+    const payload = { employeeId, startDate, endDate, days: 5, observations: 'Confirmado pelo RH' };
+    const submit = (body = payload) => request(app).post('/api/v1/leave/requests')
+      .set(...auth(actor)).set(...tenant(companyId)).send(body);
+    const decision = (row: { id: string; version: number }, action: string, comments?: string) =>
+      request(app).post(`/api/v1/leave/requests/${row.id}/${action}`)
+        .set(...auth(reviewer)).set(...tenant(companyId)).send({ expectedVersion: row.version, comments });
+    const balance = (id: string, year: number) => request(app).get(`/api/v1/leave/accounts/${id}/balance`)
+      .query({ year }).set(...auth(actor)).set(...tenant(companyId));
+    const calculate = () => request(app).post('/api/v1/attendance/days/recalculate')
+      .set(...auth(actor)).set(...tenant(companyId)).send({ employeeId, workDate: startDate });
+
+    const suggestion = await request(app).get('/api/v1/leave/requests/suggest-days')
+      .query({ startDate, endDate }).set(...auth(actor)).set(...tenant(companyId));
+    expect(suggestion.body).toMatchObject({ success: true, data: { suggestedDays: 4 } });
+    expect((await submit({ ...payload, endDate: '2026-12-27' })).status).toBe(400);
+
+    const submitted = await submit();
+    expect(submitted.body).toMatchObject({ success: true, data: {
+      status: 'PENDING_APPROVAL', requestedDays: 5, reason: payload.observations,
+    } });
+    expect((await submit({ ...payload, startDate: endDate, endDate: '2027-01-04', days: 1 })).status).toBe(409);
+    const approved = await decision(submitted.body.data, 'approve');
+    expect(approved.body).toMatchObject({ success: true, data: { status: 'APPROVED' } });
+    expect((await balance(approved.body.data.accountId, 2026)).body.data)
+      .toMatchObject({ year: 2026, entitled: 0, approvedDays: 5, available: -5 });
+    expect((await balance(approved.body.data.accountId, 2027)).body.data)
+      .toMatchObject({ year: 2027, entitled: 0, approvedDays: 0, available: 0 });
+    expect((await calculate()).body.data).toMatchObject({ status: 'LEAVE', occurrences: [] });
+    expect((await decision(approved.body.data, 'cancel')).body.data.status).toBe('CANCELLED');
+    expect((await calculate()).body.data).toMatchObject({ status: 'ABSENT', occurrences: [
+      expect.objectContaining({ type: 'ABSENCE_UNCLASSIFIED' }),
+    ] });
+    const newRequest = await submit();
+    expect(newRequest.status).toBe(201);
+    expect((await decision(newRequest.body.data, 'approve')).status).toBe(409);
+    expect((await decision(newRequest.body.data, 'reject', 'Período incompatível')).body.data.status).toBe('REJECTED');
+    expect((await submit()).status).toBe(201);
+  });
+
+  it('requires distinct approval and salary review and invalidates the review when the absence changes', async () => {
+    const path = '/api/v1/attendance/absences';
+    const fields = { reason: 'Ocorrência para conferência', startDate: '2026-11-04', endDate: '2026-11-04',
+      unit: 'HOURS', duration: 8, qualification: 'JUSTIFIED' };
+    const create = (body: Record<string, unknown>) => request(app).post(path)
+      .set(...auth(actor)).set(...tenant(companyId)).send({ employeeId, ...body });
+    const plan = () => withAbsenceTenant(companyId,
+      transaction => readMonthlyAbsencePlan(companyId, employeeId, '2026-11-01', '2026-11-30', transaction));
+    expect((await request(app).get(path).set(...auth(outsider)).set(...tenant(companyId))).status).toBe(403);
+    expect((await create({ ...fields, attachmentIds: [randomUUID()] })).status).toBe(404);
+    expect((await create({ ...fields, effect: 'LOSS' })).status).toBe(403);
+    const pending = await create(fields);
+    expect(pending.body).toMatchObject({ success: true, data: { status: 'PENDING', effect: 'UNCONFIRMED', version: 1 } });
+    const id = pending.body.data.id;
+    const decide = (expectedVersion: number) => request(app).post(`${path}/${id}/decisions`)
+      .set(...auth(reviewer)).set(...tenant(companyId)).send({ status: 'APPROVED', expectedVersion });
+    const conference = (input: Record<string, unknown>) => request(app).post(`${path}/${id}/conferences`)
+      .set(...auth(reviewer)).set(...tenant(companyId)).send(input);
+    const setEffect = (effect: string, expectedVersion: number) => request(app).patch(`${path}/${id}/effect`)
+      .set(...auth(reviewer)).set(...tenant(companyId)).send({ effect, expectedVersion });
+    const terms = { effect: 'LOSS', weeklyMinutes: 2640, dailyMinutes: 480,
+      mealPolicy: 'FIXED', transportPolicy: 'FIXED', foundation: 'Duração e efeitos confirmados pelo RH' };
+    expect((await conference({ ...terms, expectedVersion: 1 })).status).toBe(409);
+    await expect(plan()).rejects.toThrow('aprovação e conferência');
+    expect((await decide(1)).body.data.status).toBe('APPROVED');
+    await expect(plan()).rejects.toThrow('aprovação e conferência');
+    expect((await setEffect('LOSS', 2)).body.data).toMatchObject({ status: 'APPROVED', effect: 'LOSS', version: 3 });
+    expect((await conference({ ...terms, foundation: 'Curto', expectedVersion: 3 })).status).toBe(400);
+    expect((await conference({ ...terms, expectedVersion: 3 })).body.data.minutes).toBe(480);
+    const first = await plan();
+    expect(first).toMatchObject({ minutes: 480, signature: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    const edit = (body: Record<string, unknown>) => request(app).put(`${path}/${id}`)
+      .set(...auth(actor)).set(...tenant(companyId)).send(body);
+    expect((await edit({ ...fields, effect: 'NO_LOSS', expectedVersion: 3 })).status).toBe(403);
+    const edited = await edit({ ...fields, reason: 'Registo corrigido', expectedVersion: 3 });
+    expect(edited.body.data).toMatchObject({ status: 'PENDING', effect: 'LOSS', version: 4 });
+    expect((await decide(4)).body.data.status).toBe('APPROVED');
+    await expect(plan()).rejects.toThrow('aprovação e conferência');
+    expect((await setEffect('NO_LOSS', 5)).body.data).toMatchObject({ effect: 'NO_LOSS', version: 6 });
+    expect((await conference({ effect: 'NO_LOSS', foundation: terms.foundation, expectedVersion: 6 })).status).toBe(201);
+    const second = await plan();
+    expect(second.minutes).toBe(0);
+    expect(second.signature).not.toBe(first.signature);
+    const history = await request(app).get(`${path}/${id}`).set(...auth(actor)).set(...tenant(companyId));
+    expect(history.body.data.conferences).toEqual([
+      expect.objectContaining({ current: true, version: 2, effect: 'NO_LOSS' }),
+      expect.objectContaining({ current: false, version: 1, absence: expect.objectContaining({ ...fields, duration: '8', effect: 'LOSS' }) }),
+    ]);
+    const changed = await setEffect('LOSS', 6);
+    expect(changed.body.data).toMatchObject({ status: 'APPROVED', effect: 'LOSS', version: 7 });
+    await expect(plan()).rejects.toThrow('aprovação e conferência');
   });
 
   it('runs the attendance schema migration up and down on SQLite', async () => {

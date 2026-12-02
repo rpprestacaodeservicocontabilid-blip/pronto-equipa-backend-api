@@ -15,6 +15,10 @@ Motor interno e puro de cálculo salarial. O domínio não importa Express, Sequ
 
 O adaptador lê o snapshot actualmente criado por `payroll`. Para assiduidade detalhada, o leitor de fontes deve incluir `data.engineInput` com campos `attendance`, `deductions`, `leave` e, opcionalmente, `segments` já normalizados. Horas/ausências não são inferidas a partir de campos arbitrários de dias de presença.
 
+Envie montantes de entrada como decimais canónicos, por exemplo `"1234.50"`, entre zero e `999999999999.99` AOA. Salários, rubricas, descontos de ausência e deduções rejeitam mais de duas casas. A conversão de apresentação de `1.234,50 Kz` é responsabilidade do formulário. O cálculo interno mantém precisão adicional para taxas e proporções.
+
+O motor trunca as contribuições de INSS e o IRT mensal ao cêntimo depois do cálculo. As restantes operações continuam a usar a política de arredondamento do conjunto de regras quando aplicável. O truncamento é uma regra do produto com confirmação fiscal externa pendente.
+
 ```ts
 {
   tenantId: 17,

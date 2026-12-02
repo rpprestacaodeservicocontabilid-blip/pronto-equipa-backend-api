@@ -2,7 +2,6 @@ import { Queue, Worker } from 'bullmq';
 import { RedisManager } from '../../../../infra/redis';
 import { logger } from '../../../../config/logger';
 import { SequelizeMembershipReader } from '../../../tenancy/infrastructure/persistence/readers/sequelize-membership.reader';
-import { CompanyModel } from '../../../tenancy/infrastructure/persistence/models/company.model';
 import { DocumentsApplicationService } from '../../application/use-cases/documents-application.service';
 export class DocumentsRuntime {
   private queue?: Queue;
@@ -11,22 +10,8 @@ export class DocumentsRuntime {
   operationalHandles() {
     return { queue: this.queue, worker: this.worker };
   }
-  private expiryTimer?: ReturnType<typeof setInterval>;
-  private expiring = false;
   constructor(private readonly service: DocumentsApplicationService) {}
   start() {
-    this.expiryTimer = setInterval(
-      () => {
-        void this.expireTenants().catch((e) =>
-          logger.error('[documents] expiry sweep failed', { message: String(e) }),
-        );
-      },
-      60 * 60 * 1000,
-    );
-    this.expiryTimer.unref();
-    void this.expireTenants().catch((e) =>
-      logger.error('[documents] initial expiry sweep failed', { message: String(e) }),
-    );
     if (process.env.DOCUMENTS_WORKER_ENABLED !== 'true') return;
     if (!RedisManager.isEnabled()) throw new Error('Documents workers require Redis.');
     const r = RedisManager.client.options;
@@ -93,22 +78,7 @@ export class DocumentsRuntime {
       logger.error('[documents] worker error', { message: e.message }),
     );
   }
-  private async expireTenants() {
-    if (this.expiring) return;
-    this.expiring = true;
-    try {
-      const companies = await CompanyModel.findAll({
-        where: { status: 'ACTIVE' },
-        attributes: ['id'],
-        order: [['id', 'ASC']],
-      });
-      for (const company of companies) await this.service.markExpired(Number(company.id));
-    } finally {
-      this.expiring = false;
-    }
-  }
   async stop() {
-    if (this.expiryTimer) clearInterval(this.expiryTimer);
     await this.worker?.close();
     await this.queue?.close();
   }

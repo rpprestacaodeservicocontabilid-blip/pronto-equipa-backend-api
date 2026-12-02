@@ -10,6 +10,8 @@ import {
 import { EmployeeModel } from '../../../../employees/infrastructure/persistence/models/employee.model';
 import { EmploymentContractModel } from '../../../../contracts/infrastructure/persistence/models/employment-contract.model';
 import { CompanyModel } from '../../../../tenancy/infrastructure/persistence/models/company.model';
+import { PayrollEmployeeResultModel, PayrollPeriodModel, PayrollRunModel } from '../../../../payroll/infrastructure/persistence/models/payroll.models';
+import { loanMovementReference, PayrollLoanMovement } from '../../../domain/payroll-loan-movement';
 import { RepaymentPlanGenerator } from '../../../domain/services/repayment-plan-generator.service';
 import { Money } from '../../../domain/value-objects/money.vo';
 import { EmployeeLoanModel } from '../models/employee-loan.model';
@@ -24,6 +26,7 @@ import { LoanPolicyModel } from '../models/loan-policy.model';
 import { LoanRenegotiationModel } from '../models/loan-renegotiation.model';
 import { LoanRepaymentModel } from '../models/loan-repayment.model';
 import { RepaymentPlanModel } from '../models/repayment-plan.model';
+import { legacyPayrollAdjustments } from './legacy-payroll-adjustments';
 
 type Frequency = 'MONTHLY' | 'BIWEEKLY' | 'WEEKLY';
 type ApplicationInput = {
@@ -32,11 +35,15 @@ type ApplicationInput = {
   requestedAmount: string;
   currency: string;
   installmentCount: number;
+  fixedInstallmentAmount?: string | null;
   frequency: Frequency;
   firstDueDate: string;
   annualInterestBps?: number;
   reason: string;
 };
+type RepaymentInput = { amount: string; source: string; externalReference: string; idempotencyKey: string;
+  installmentId?: string; payrollMonth?: string; reason?: string };
+type RepaymentEvidence = { payrollMonth?: string; payrollRunId?: string; reason?: string };
 type PolicyInput = {
   code: string;
   effectiveFrom: string;
@@ -51,6 +58,8 @@ type PolicyInput = {
 
 const now = (): Date => new Date();
 const today = (): string => now().toISOString().slice(0, 10);
+const draftLoanStatuses = ['DRAFT', 'PENDING_DISBURSEMENT', 'DISBURSEMENT_FAILED'];
+const plannedStatuses = ['PENDING', 'PARTIALLY_PAID'] as const;
 const MAX_CENTS = 999_999_999_999_999n;
 const toCents = (value: string | number): bigint => {
   const normalized = typeof value === 'number' && Number.isFinite(value) ? value.toFixed(2) : value;
@@ -65,6 +74,11 @@ const toCents = (value: string | number): bigint => {
 const centsToString = (value: bigint): string => {
   if (value < 0n) throw new ConflictError('Loan balance cannot become negative.');
   return `${value / 100n}.${String(value % 100n).padStart(2, '0')}`;
+};
+const reversalMagnitude = (value: string | number): bigint => toCents(String(value).replace(/^-/, ''));
+const negativeAmount = (value: string | number): string => {
+  const magnitude = toCents(value);
+  return magnitude === 0n ? '0.00' : `-${centsToString(magnitude)}`;
 };
 const dateIsValid = (value: string): boolean => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -125,10 +139,12 @@ export class SequelizeLoansRepository {
 
   async updateApplication(companyId: number, id: string, input: Partial<ApplicationInput>) {
     return withTenant(companyId, async (transaction) => {
+      await this.lockCompany(companyId, transaction);
       const application = await this.requireApplication(companyId, id, transaction, true);
       if (application.status !== 'DRAFT')
         throw new ConflictError('Only draft loan applications can be changed.');
       const merged = { ...application.toJSON(), ...input };
+      await this.requireEmployee(companyId, merged.employeeId, transaction);
       this.validateApplication(merged);
       const policy = await this.findPolicy(companyId, today(), transaction, merged.loanType);
       if (policy) this.validateAgainstPolicy(merged, policy);
@@ -157,7 +173,7 @@ export class SequelizeLoansRepository {
         where: {
           companyId,
           employeeId: application.employeeId,
-          status: { [Op.in]: ['ACTIVE', 'SUSPENDED', 'PENDING_DISBURSEMENT'] },
+          status: { [Op.in]: ['ACTIVE', 'SUSPENDED', ...draftLoanStatuses] },
         },
         transaction,
       });
@@ -209,7 +225,7 @@ export class SequelizeLoansRepository {
           where: {
             companyId,
             employeeId: application.employeeId,
-            status: { [Op.in]: ['ACTIVE', 'SUSPENDED', 'PENDING_DISBURSEMENT'] },
+            status: { [Op.in]: ['ACTIVE', 'SUSPENDED', ...draftLoanStatuses] },
           },
           transaction,
         });
@@ -417,7 +433,7 @@ export class SequelizeLoansRepository {
         }
         return existing;
       }
-      if (loan.status !== 'PENDING_DISBURSEMENT')
+      if (!draftLoanStatuses.includes(loan.status))
         throw new ConflictError('Only approved loans awaiting disbursement can be disbursed.');
       const disbursement = await LoanDisbursementModel.create(
         {
@@ -459,7 +475,7 @@ export class SequelizeLoansRepository {
       });
       if (!disbursement) throw new NotFoundError('Loan disbursement');
       if (disbursement.status === 'CONFIRMED') return loan;
-      if (disbursement.status !== 'REQUESTED' || loan.status !== 'PENDING_DISBURSEMENT') {
+      if (disbursement.status !== 'REQUESTED' || !draftLoanStatuses.includes(loan.status)) {
         throw new ConflictError('This disbursement cannot be confirmed.');
       }
       if (!paymentReference.trim())
@@ -523,85 +539,27 @@ export class SequelizeLoansRepository {
     });
   }
 
-  async registerRepayment(
-    companyId: number,
-    actorUserId: number,
-    loanId: string,
-    input: { amount: string; source: string; externalReference: string; idempotencyKey: string },
-  ) {
-    const amount = toCents(input.amount);
-    if (amount <= 0n || !input.externalReference.trim())
-      throw new ValidationError(
-        'A positive repayment and external confirmation reference are required.',
-      );
-    return withTenant(companyId, async (transaction) => {
-      await this.lockCompany(companyId, transaction);
-      const loan = await this.requireLoan(companyId, loanId, transaction, true);
-      const existing = await LoanRepaymentModel.findOne({
-        where: { companyId, source: input.source, idempotencyKey: input.idempotencyKey },
-        transaction,
+  async registerRepayment(companyId: number, actorUserId: number, loanId: string, input: RepaymentInput) {
+    const source = input.source.trim().toUpperCase();
+    if (!source || !input.externalReference.trim()) throw new ValidationError('Indique origem e referência do movimento.');
+    if (source === 'SETTLEMENT' || source === 'REVERSAL') throw new ValidationError('Use a operação própria do movimento.');
+    if (source === 'ADJUSTMENT' && !input.reason?.trim()) throw new ValidationError('O ajuste exige motivo.');
+    if (source === 'PAYROLL' ? !input.payrollMonth || input.installmentId : input.payrollMonth)
+      throw new ValidationError('O desconto salarial avulso exige competência e não referencia uma prestação.');
+    if (input.payrollMonth && !/^\d{4}-(0[1-9]|1[0-2])$/.test(input.payrollMonth))
+      throw new ValidationError('Competência salarial inválida.');
+    try {
+      return await withTenant(companyId, async transaction => {
+        await this.lockCompany(companyId, transaction);
+        const repayment = await this.registerRepaymentInTransaction(companyId, actorUserId, loanId, input.amount, source,
+          input.externalReference, input.idempotencyKey, input.installmentId ?? null, transaction,
+          { payrollMonth: input.payrollMonth, reason: input.reason?.trim() });
+        return repayment;
       });
-      if (existing) {
-        if (
-          existing.loanId !== loanId ||
-          existing.externalReference !== input.externalReference ||
-          toCents(existing.amount) !== amount
-        ) {
-          throw new ConflictError(
-            'Repayment idempotency key was already used for a different payment.',
-          );
-        }
-        return existing;
-      }
-      if (!['ACTIVE', 'SUSPENDED'].includes(loan.status))
-        throw new ConflictError('Repayments require a disbursed loan.');
-      const currentBalance = await this.balance(companyId, loan.id, loan.currency, transaction);
-      if (amount > toCents(currentBalance.total))
-        throw new ConflictError('Repayment exceeds the outstanding loan balance.');
-      const repayment = await LoanRepaymentModel.create(
-        {
-          id: randomUUID(),
-          companyId,
-          loanId,
-          amount: input.amount,
-          currency: loan.currency,
-          source: input.source,
-          externalReference: input.externalReference,
-          idempotencyKey: input.idempotencyKey,
-          status: 'CONFIRMED',
-          createdBy: actorUserId,
-          createdAt: now(),
-        },
-        { transaction },
-      );
-      await this.allocateRepayment(companyId, actorUserId, loan, repayment, amount, transaction);
-      const balance = await this.balance(companyId, loan.id, loan.currency, transaction);
-      if (balance.total === '0.00') {
-        await loan.update(
-          { status: 'SETTLED', version: loan.version + 1, updatedAt: now() },
-          { transaction },
-        );
-        await this.requireApplication(companyId, loan.applicationId, transaction).then((app) =>
-          app.update(
-            { status: 'SETTLED', version: app.version + 1, updatedAt: now() },
-            { transaction },
-          ),
-        );
-        await this.event(transaction, companyId, loan.id, 'loans.loan.settled', {
-          repaymentId: repayment.id,
-        });
-      }
-      await this.event(transaction, companyId, loan.id, 'loans.repayment.confirmed', {
-        repaymentId: repayment.id,
-        amount: input.amount,
-        source: input.source,
-      });
-      return repayment;
-    }).catch((error: unknown) => {
-      if (error instanceof UniqueConstraintError)
-        throw new ConflictError('Repayment reference was already processed.');
+    } catch (error) {
+      if (error instanceof UniqueConstraintError) throw new ConflictError('A referência do movimento já foi processada.');
       throw error;
-    });
+    }
   }
 
   async listRepayments(companyId: number, loanId: string) {
@@ -621,9 +579,83 @@ export class SequelizeLoansRepository {
     loanId: string,
     repaymentId: string,
     reversalReference: string,
+    reason: string,
   ) {
+    if (!reason?.trim()) throw new ValidationError('O estorno exige motivo.');
     return withTenant(companyId, async (transaction) => {
       await this.lockCompany(companyId, transaction);
+      return this.reverseRepaymentInTransaction(companyId, actorUserId, loanId, repaymentId, reversalReference, reason, transaction);
+    });
+  }
+
+  async reversePayrollClosing(companyId: number, runId: string, actor: number, reason: string,
+    lines: Array<{ type: string; sourceReference: string; amount: string }>, transaction: Transaction) {
+    const linked = await LoanRepaymentModel.findAll({
+      where: { companyId, payrollRunId: runId, source: 'PAYROLL' },
+      order: [['createdAt', 'DESC'], ['id', 'DESC']], transaction, lock: transaction.LOCK.UPDATE,
+    });
+    const repayments = new Map(linked.map(repayment => [repayment.id, repayment]));
+    const legacyRepaymentIds = new Set<string>();
+    const evidence = new Map<string, string>();
+    const deductions = await LoanDeductionModel.findAll({
+      where: { companyId, payrollRunId: runId, status: { [Op.in]: ['REQUESTED', 'CONFIRMED', 'PARTIAL'] } },
+      transaction, lock: transaction.LOCK.UPDATE,
+    });
+    for (const deduction of deductions) {
+      const reference = `loan-deduction:${deduction.id}`;
+      if (deduction.status === 'REQUESTED') {
+        evidence.set(reference, String(deduction.requestedAmount));
+        continue;
+      }
+      const historic = await LoanRepaymentModel.findOne({
+        where: { companyId, loanId: deduction.loanId, source: 'PAYROLL', externalReference: `${runId}:${deduction.id}` },
+        transaction, lock: transaction.LOCK.UPDATE,
+      });
+      if (!historic || (historic.payrollRunId && historic.payrollRunId !== runId))
+        throw new ConflictError('Falta a alocação de um desconto salarial confirmado.');
+      repayments.set(historic.id, historic);
+      legacyRepaymentIds.add(historic.id);
+      evidence.set(reference, String(historic.amount));
+    }
+    for (const repayment of linked) {
+      if (legacyRepaymentIds.has(repayment.id)) continue;
+      const reference = repayment.installmentId ? `loan-installment:${repayment.installmentId}` : `loan-repayment:${repayment.id}`;
+      if (evidence.has(reference)) throw new ConflictError('Existe mais de um movimento para a mesma linha salarial.');
+      evidence.set(reference, String(repayment.amount));
+    }
+    for (const line of lines) {
+      if (!/^loan-(installment|repayment|deduction):/.test(line.sourceReference)) continue;
+      const amount = evidence.get(line.sourceReference);
+      if (!amount || line.type !== 'DEDUCTION' || toCents(amount) !== toCents(line.amount))
+        throw new ConflictError('A memória do fecho e os movimentos de empréstimo exigem reconciliação.');
+      evidence.delete(line.sourceReference);
+    }
+    if (evidence.size) {
+      const run = await PayrollRunModel.findOne({ where: { companyId, id: runId, status: 'CLOSED' }, transaction });
+      if (run) {
+        const adjustments = await legacyPayrollAdjustments(companyId, run.year, run.month, run.employeeIds, transaction);
+        const linkedIds = new Set(linked.map(row => row.id));
+        for (const movement of [...adjustments.values()].flat()) {
+          const reference = `loan-repayment:${movement.id}`;
+          const amount = evidence.get(reference);
+          if (linkedIds.has(movement.id) && amount && toCents(amount) === toCents(movement.amount)) evidence.delete(reference);
+        }
+      }
+      if (evidence.size) throw new ConflictError('Existem movimentos de empréstimo sem linha salarial no fecho.');
+    }
+    for (const repayment of repayments.values()) {
+      await this.reverseRepaymentInTransaction(companyId, actor, repayment.loanId, repayment.id,
+        `payroll-annulment:${runId}:${repayment.id}`, reason, transaction, runId);
+    }
+    for (const deduction of deductions) {
+      await deduction.update({ status: deduction.status === 'REQUESTED' ? 'REJECTED' : 'REVERSED',
+        updatedAt: now() }, { transaction });
+    }
+    return [...repayments.keys()];
+  }
+
+  private async reverseRepaymentInTransaction(companyId: number, actorUserId: number, loanId: string, repaymentId: string,
+    reversalReference: string, reason: string, transaction: Transaction, payrollRunId?: string) {
       const loan = await this.requireLoan(companyId, loanId, transaction, true);
       const repayment = await LoanRepaymentModel.findOne({
         where: { id: repaymentId, companyId, loanId },
@@ -631,7 +663,11 @@ export class SequelizeLoansRepository {
         lock: transaction.LOCK.UPDATE,
       });
       if (!repayment) throw new NotFoundError('Loan repayment');
-      if (repayment.status === 'REVERSED') return repayment;
+      if (repayment.status !== 'CONFIRMED') throw new ConflictError('O movimento já foi estornado.');
+      if (!['ACTIVE', 'SETTLED', 'SUSPENDED'].includes(loan.status))
+        throw new ConflictError('O empréstimo não permite estorno neste estado.');
+      if (!payrollRunId && (repayment.payrollRunId || (repayment.source === 'PAYROLL' && !repayment.payrollMonth)))
+        throw new ConflictError('O desconto salarial exige anulação conciliada do fecho.');
       if (!reversalReference.trim()) throw new ValidationError('A reversal reference is required.');
       const originals = await LoanLedgerEntryModel.findAll({
         where: { companyId, loanId, source: 'REPAYMENT', externalReference: repayment.id },
@@ -649,10 +685,10 @@ export class SequelizeLoansRepository {
             loanId,
             installmentId: original.installmentId,
             entryType: 'REVERSAL',
-            principalAmount: original.principalAmount,
-            interestAmount: original.interestAmount,
+            principalAmount: negativeAmount(original.principalAmount),
+            interestAmount: negativeAmount(original.interestAmount),
             currency: original.currency,
-            source: `REVERSAL:${repayment.source}`,
+            source: 'REVERSAL',
             externalReference: reversalReference,
             idempotencyKey: `REVERSAL:${repayment.id}:${original.id}`,
             occurredAt: now(),
@@ -661,7 +697,7 @@ export class SequelizeLoansRepository {
           { transaction },
         );
       }
-      await repayment.update({ status: 'REVERSED' }, { transaction });
+      await repayment.update({ status: 'REVERSED', reversalReason: reason.trim() }, { transaction });
       if (loan.status === 'SETTLED') {
         await loan.update(
           { status: 'ACTIVE', version: loan.version + 1, updatedAt: now() },
@@ -672,6 +708,9 @@ export class SequelizeLoansRepository {
           { status: 'ACTIVE', version: app.version + 1, updatedAt: now() },
           { transaction },
         );
+        const plan = await RepaymentPlanModel.findOne({ where: { companyId, loanId, status: 'ACTIVE' }, transaction });
+        if (plan) await LoanInstallmentModel.update({ status: 'PENDING' },
+          { where: { companyId, loanId, planId: plan.id, status: 'CANCELLED' }, transaction });
       }
       const affectedInstallments = [
         ...new Set(
@@ -700,9 +739,9 @@ export class SequelizeLoansRepository {
       await this.event(transaction, companyId, loan.id, 'loans.repayment.reversed', {
         repaymentId,
         reversalReference,
+        reason: reason.trim(),
       });
       return repayment;
-    });
   }
 
   async requestDeductions(
@@ -794,6 +833,41 @@ export class SequelizeLoansRepository {
         lock: transaction.LOCK.UPDATE,
       });
       if (!deduction) throw new NotFoundError('Payroll deduction');
+      const loan = await this.requireLoan(companyId, deduction.loanId, transaction, true);
+      const run = await PayrollRunModel.findOne({ where: { companyId, id: input.payrollRunId, status: 'CLOSED' }, transaction });
+      const result = run ? await PayrollEmployeeResultModel.findOne({
+        where: { companyId, runId: run.id, employeeId: loan.employeeId }, transaction,
+      }) : null;
+      const evidence = result?.get('calculationSnapshot') as { lines?: Array<{
+        sourceReference: string; amount: string; type: string;
+      }> } | undefined;
+      const matching = evidence?.lines?.find(line => line.type === 'DEDUCTION' &&
+        line.sourceReference === `loan-deduction:${id}`);
+      if (!run || !matching || toCents(matching.amount) !== toCents(input.confirmedAmount))
+        throw new ConflictError('A execução fechada não comprova este desconto.');
+      const period = await PayrollPeriodModel.findOne({ where: { companyId, id: run.periodId }, transaction });
+      return this.confirmLegacyDeduction(companyId, actorUserId, deduction, input,
+        period?.startDate.slice(0, 7), transaction, false);
+    });
+  }
+
+  async settleLegacyPayrollDeduction(companyId: number, actor: number, runId: string, employeeId: string,
+    month: string, id: string, amount: string, transaction: Transaction) {
+    const deduction = await LoanDeductionModel.findOne({ where: { companyId, id }, transaction, lock: transaction.LOCK.UPDATE });
+    if (!deduction || deduction.payrollRunId !== runId) throw new ConflictError('Desconto legado indisponível para o fecho.');
+    const loan = await this.requireLoan(companyId, deduction.loanId, transaction, true);
+    const installment = await LoanInstallmentModel.findOne({
+      where: { companyId, loanId: loan.id, id: deduction.installmentId }, transaction,
+    });
+    if (loan.employeeId !== employeeId || installment?.dueDate.slice(0, 7) !== month)
+      throw new ConflictError('O desconto legado não pertence ao trabalhador ou à competência.');
+    return this.confirmLegacyDeduction(companyId, actor, deduction,
+      { payrollRunId: runId, confirmedAmount: amount, idempotencyKey: `payroll:${runId}:${id}` }, month, transaction, true);
+  }
+
+  private async confirmLegacyDeduction(companyId: number, actorUserId: number, deduction: LoanDeductionModel,
+    input: { payrollRunId: string; confirmedAmount: string; idempotencyKey: string }, month: string | undefined,
+    transaction: Transaction, exact: boolean) {
       if (deduction.payrollRunId && deduction.payrollRunId !== input.payrollRunId)
         throw new ConflictError('Deduction is reserved by another payroll execution.');
       if (
@@ -806,7 +880,7 @@ export class SequelizeLoansRepository {
         throw new ConflictError('This payroll deduction cannot be confirmed.');
       const confirmed = toCents(input.confirmedAmount);
       const requested = toCents(deduction.requestedAmount);
-      if (confirmed <= 0n || confirmed > requested)
+      if (confirmed <= 0n || confirmed > requested || (exact && confirmed !== requested))
         throw new ValidationError(
           'Confirmed deduction must be positive and no greater than requested.',
         );
@@ -820,6 +894,7 @@ export class SequelizeLoansRepository {
         input.idempotencyKey,
         deduction.installmentId,
         transaction,
+        { payrollRunId: input.payrollRunId, payrollMonth: month },
       );
       await deduction.update(
         {
@@ -836,7 +911,86 @@ export class SequelizeLoansRepository {
         amount: input.confirmedAmount,
       });
       return deduction;
+  }
+
+  async payrollMovements(companyId: number, employeeId: string, month: string, transaction: Transaction):
+  Promise<PayrollLoanMovement[]> {
+    const first = `${month}-01`;
+    if (!dateIsValid(first)) throw new ValidationError('Competência salarial inválida.');
+    const following = new Date(`${first}T00:00:00Z`);
+    following.setUTCMonth(following.getUTCMonth() + 1);
+    const loans = await EmployeeLoanModel.findAll({
+      where: { companyId, employeeId, status: { [Op.in]: ['ACTIVE', 'SETTLED', 'SUSPENDED'] } }, transaction,
     });
+    if (!loans.length) return [];
+    const active = new Map(loans.filter(loan => loan.status === 'ACTIVE').map(loan => [loan.id, loan]));
+    const plans = await RepaymentPlanModel.findAll({
+      where: { companyId, loanId: { [Op.in]: [...active.keys()] }, status: 'ACTIVE' }, transaction,
+    });
+    const installments = await LoanInstallmentModel.findAll({
+      where: { companyId, loanId: { [Op.in]: [...active.keys()] }, planId: { [Op.in]: plans.map(plan => plan.id) },
+        dueDate: { [Op.gte]: first, [Op.lt]: following.toISOString().slice(0, 10) },
+        status: { [Op.in]: [...plannedStatuses] } },
+      transaction,
+    });
+    if (installments.length && await LoanDeductionModel.count({
+      where: { companyId, installmentId: installments.map(item => item.id), status: 'REQUESTED',
+        payrollRunId: { [Op.ne]: null } }, transaction,
+    })) throw new ConflictError('Uma prestação tem um desconto anterior reservado. Conclua ou cancele esse processamento.');
+    const remaining = new Map<string, bigint>();
+    const items: PayrollLoanMovement[] = [];
+    for (const installment of installments) {
+      const loan = active.get(installment.loanId)!;
+      if (loan.currency !== 'AOA') throw new ConflictError('A folha exige dívida em kwanzas.');
+      const paid = await this.installmentPaid(companyId, installment.id, transaction);
+      const due = toCents(installment.principalDue) + toCents(installment.interestDue) - toCents(paid.total);
+      const available = remaining.get(loan.id) ?? toCents((await this.balance(companyId, loan.id, loan.currency, transaction)).total);
+      if (due <= 0n || due > available) throw new ConflictError('As prestações da competência excedem o saldo da dívida.');
+      remaining.set(loan.id, available - due);
+      items.push({ kind: 'INSTALLMENT', id: installment.id, loanId: loan.id, amount: centsToString(due) });
+    }
+    const confirmed = await LoanRepaymentModel.findAll({
+      where: { companyId, loanId: loans.map(loan => loan.id), source: 'PAYROLL', status: 'CONFIRMED',
+        payrollMonth: month, payrollRunId: null, installmentId: null }, transaction,
+    });
+    const legacy = confirmed.length ? await legacyPayrollAdjustments(companyId, Number(month.slice(0, 4)),
+      Number(month.slice(5, 7)), [employeeId], transaction) : new Map<string, Array<{ id: string }>>();
+    const previouslyAttributed = new Set([...legacy.values()].flat().map(movement => movement.id));
+    for (const repayment of confirmed) {
+      if (previouslyAttributed.has(repayment.id)) continue;
+      if (repayment.currency !== 'AOA' || toCents(repayment.amount) <= 0n)
+        throw new ConflictError('Desconto salarial avulso incompatível com a folha.');
+      items.push({ kind: 'AD_HOC', id: repayment.id, loanId: repayment.loanId, amount: centsToString(toCents(repayment.amount)) });
+    }
+    return items.sort((a, b) => loanMovementReference(a).localeCompare(loanMovementReference(b)));
+  }
+
+  async assertPayrollMovementsCurrent(companyId: number, employeeId: string, month: string,
+    captured: PayrollLoanMovement[], transaction: Transaction) {
+    const current = await this.payrollMovements(companyId, employeeId, month, transaction);
+    if (current.length !== captured.length || current.some((item, index) => {
+      const previous = captured[index];
+      return item.id !== previous.id || item.kind !== previous.kind || item.loanId !== previous.loanId || item.amount !== previous.amount;
+    })) throw new ConflictError('As prestações ou os descontos avulsos mudaram. Revalide a folha.');
+    return current;
+  }
+
+  // Chamado na transacção que fecha a folha, com a empresa já bloqueada.
+  async settlePayrollMovements(companyId: number, actor: number, runId: string, employeeId: string, month: string,
+    captured: PayrollLoanMovement[], transaction: Transaction) {
+    const current = await this.assertPayrollMovementsCurrent(companyId, employeeId, month, captured, transaction);
+    for (const item of current) {
+      if (item.kind === 'AD_HOC') {
+        await LoanRepaymentModel.update({ payrollRunId: runId }, { where: { companyId, id: item.id, payrollRunId: null }, transaction });
+        await this.event(transaction, companyId, item.loanId, 'loans.payroll-repayment.associated', {
+          repaymentId: item.id, payrollRunId: runId, month, amount: item.amount,
+        });
+      } else {
+        const key = `payroll:${runId}:${item.id}`;
+        await this.registerRepaymentInTransaction(companyId, actor, item.loanId, item.amount, 'PAYROLL',
+          key, key, item.id, transaction, { payrollRunId: runId, payrollMonth: month });
+      }
+    }
   }
 
   async listDeductions(
@@ -868,7 +1022,7 @@ export class SequelizeLoansRepository {
     if (
       !dateIsValid(input.firstDueDate) ||
       input.installmentCount < 1 ||
-      input.installmentCount > 120
+      input.installmentCount > 240 || input.frequency !== 'MONTHLY'
     ) {
       throw new ValidationError('Invalid renegotiated repayment schedule.');
     }
@@ -985,21 +1139,60 @@ export class SequelizeLoansRepository {
     companyId: number,
     actorUserId: number,
     id: string,
-    action: 'SUSPEND' | 'RESUME',
+    action: 'CANCEL' | 'RESUME',
+    reason?: string,
   ) {
     return withTenant(companyId, async (transaction) => {
+      await this.lockCompany(companyId, transaction);
       const loan = await this.requireLoan(companyId, id, transaction, true);
-      const expected = action === 'SUSPEND' ? 'ACTIVE' : 'SUSPENDED';
-      const next = action === 'SUSPEND' ? 'SUSPENDED' : 'ACTIVE';
-      if (loan.status !== expected)
-        throw new ConflictError(`Loan must be ${expected} before this operation.`);
+      if (action === 'CANCEL') {
+        if (!reason?.trim()) throw new ValidationError('Indique o motivo do cancelamento.');
+        if (!draftLoanStatuses.includes(loan.status) && !['ACTIVE', 'SUSPENDED'].includes(loan.status))
+          throw new ConflictError('O empréstimo não permite cancelamento neste estado.');
+        if (await LoanRepaymentModel.count({ where: { companyId, loanId: id, status: 'CONFIRMED' }, transaction }))
+          throw new ConflictError('Regularize os movimentos confirmados antes de cancelar.');
+        const balance = await this.balance(companyId, id, loan.currency, transaction);
+        if (toCents(balance.total) > 0n)
+          throw new ConflictError('Regularize o desembolso antes de cancelar um empréstimo com saldo.');
+        await LoanInstallmentModel.update({ status: 'CANCELLED' }, {
+          where: { companyId, loanId: id, status: { [Op.in]: [...plannedStatuses, 'SUSPENDED'] } }, transaction,
+        });
+        const app = await this.requireApplication(companyId, loan.applicationId, transaction);
+        await app.update({ status: 'CANCELLED', version: app.version + 1, updatedAt: now() }, { transaction });
+      } else if (action !== 'RESUME' || loan.status !== 'SUSPENDED') {
+        throw new ConflictError('A reposição do empréstimo aplica-se apenas a uma suspensão anterior.');
+      }
+      const next = action === 'CANCEL' ? 'CANCELLED' : 'ACTIVE';
       await loan.update(
         { status: next, version: loan.version + 1, updatedAt: now() },
         { transaction },
       );
-      const event = action === 'SUSPEND' ? 'loans.loan.suspended' : 'loans.loan.resumed';
-      await this.event(transaction, companyId, loan.id, event, { actorUserId });
+      await this.event(transaction, companyId, loan.id, action === 'CANCEL' ? 'loans.loan.cancelled' : 'loans.loan.resumed',
+        { actorUserId, reason: reason?.trim() ?? null });
       return loan;
+    });
+  }
+
+  async setInstallmentStatus(companyId: number, actorUserId: number, loanId: string, installmentId: string,
+    input: { action: 'SUSPEND' | 'RESUME'; reason: string }) {
+    if (!input.reason?.trim()) throw new ValidationError('A suspensão ou reposição exige motivo.');
+    return withTenant(companyId, async transaction => {
+      await this.lockCompany(companyId, transaction);
+      const loan = await this.requireLoan(companyId, loanId, transaction, true);
+      if (loan.status !== 'ACTIVE') throw new ConflictError('O empréstimo deve estar activo.');
+      const plan = await RepaymentPlanModel.findOne({ where: { companyId, loanId, status: 'ACTIVE' }, transaction });
+      if (!plan) throw new ConflictError('Plano activo indisponível.');
+      const installment = await LoanInstallmentModel.findOne({ where: { companyId, loanId, id: installmentId, planId: plan.id },
+        transaction, lock: transaction.LOCK.UPDATE });
+      if (!installment) throw new NotFoundError('Prestação');
+      if (input.action === 'SUSPEND' ? !plannedStatuses.some(status => status === installment.status) : installment.status !== 'SUSPENDED')
+        throw new ConflictError('Estado incompatível com a suspensão ou reposição.');
+      const paid = input.action === 'RESUME' ? await this.installmentPaid(companyId, installmentId, transaction) : null;
+      await installment.update({ status: !paid ? 'SUSPENDED' : toCents(paid.total) > 0n ? 'PARTIALLY_PAID' : 'PENDING' },
+        { transaction });
+      await this.event(transaction, companyId, installmentId, input.action === 'SUSPEND' ? 'loans.installment.suspended' :
+        'loans.installment.resumed', { actorUserId, loanId, reason: input.reason.trim() });
+      return installment;
     });
   }
 
@@ -1007,25 +1200,17 @@ export class SequelizeLoansRepository {
     return withTenant(companyId, async (transaction) => {
       await this.lockCompany(companyId, transaction);
       const loan = await this.requireLoan(companyId, id, transaction, true);
-      if (!['ACTIVE', 'SUSPENDED', 'SETTLED'].includes(loan.status)) {
+      if (!['ACTIVE', 'SETTLED'].includes(loan.status)) {
         throw new ConflictError('Only disbursed loans can be settled.');
       }
       const balance = await this.balance(companyId, loan.id, loan.currency, transaction);
-      if (balance.total !== '0.00')
-        throw new ConflictError(
-          'Loan can only be settled after confirmed repayments reconcile its balance.',
-        );
-      if (loan.status !== 'SETTLED') {
-        await loan.update(
-          { status: 'SETTLED', version: loan.version + 1, updatedAt: now() },
-          { transaction },
-        );
-      }
-      await this.event(transaction, companyId, loan.id, 'loans.loan.settled', {
-        actorUserId,
-        balance,
-      });
-      return { loan, balance };
+      if (loan.status === 'SETTLED') return { loan, balance };
+      if (toCents(balance.total) <= 0n) throw new ConflictError('Não existe saldo para liquidar.');
+      const key = `settlement:${loan.id}:${loan.version}`;
+      const repayment = await this.registerRepaymentInTransaction(companyId, actorUserId, id, balance.total,
+        'SETTLEMENT', key, key, null, transaction);
+      return { loan: await this.requireLoan(companyId, id, transaction),
+        balance: await this.balance(companyId, id, loan.currency, transaction), repayment };
     });
   }
 
@@ -1081,6 +1266,7 @@ export class SequelizeLoansRepository {
       requestedAmount: string;
       currency: string;
       installmentCount: number;
+      fixedInstallmentAmount?: string | null;
       firstDueDate: string;
       frequency: Frequency;
       loanType?: LoanType;
@@ -1099,8 +1285,7 @@ export class SequelizeLoansRepository {
         );
       if (toCents(input.requestedAmount) > toCents(policy.maxAmount))
         throw new ValidationError('Amount exceeds active policy maximum.');
-      if (input.installmentCount > policy.maxInstallments)
-        throw new ValidationError('Installment count exceeds active policy maximum.');
+      if (input.frequency !== 'MONTHLY') throw new ValidationError('O plano exige vencimentos mensais.');
       const interestBps = input.annualInterestBps ?? 0;
       if (
         (!policy.interestAllowed && interestBps !== 0) ||
@@ -1115,12 +1300,16 @@ export class SequelizeLoansRepository {
         firstDueDate: input.firstDueDate,
         frequency: input.frequency,
         annualInterestBps: interestBps,
+        fixedInstallmentAmount: input.fixedInstallmentAmount,
       });
+      if (installments.length > policy.maxInstallments)
+        throw new ValidationError('Installment count exceeds active policy maximum.');
       return {
         totalAmount: centsToString(
           installments.reduce((sum, item) => sum + toCents(item.totalDue), 0n),
         ),
         installments,
+        installmentCount: installments.length,
         policyVersion: policy.version,
       };
     });
@@ -1131,7 +1320,7 @@ export class SequelizeLoansRepository {
       const loans = await EmployeeLoanModel.findAll({
         where: {
           companyId,
-          status: { [Op.in]: ['ACTIVE', 'SUSPENDED', 'PENDING_DISBURSEMENT', 'SETTLED'] },
+          status: { [Op.in]: ['ACTIVE', 'SUSPENDED', ...draftLoanStatuses, 'SETTLED'] },
         },
         transaction,
       });
@@ -1247,7 +1436,7 @@ export class SequelizeLoansRepository {
         loanNumber: `LN-${new Date().getUTCFullYear()}-${randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
         principalAmount: application.requestedAmount,
         currency: application.currency,
-        status: 'PENDING_DISBURSEMENT',
+        status: 'DRAFT',
         version: 1,
         disbursedAt: null,
         createdAt: now(),
@@ -1265,6 +1454,7 @@ export class SequelizeLoansRepository {
       application.frequency,
       interestBps,
       transaction,
+      application.fixedInstallmentAmount,
     );
     await application.update(
       { status: 'APPROVED', version: application.version + 1, updatedAt: now() },
@@ -1287,6 +1477,7 @@ export class SequelizeLoansRepository {
     frequency: Frequency,
     annualInterestBps: number,
     transaction: Transaction,
+    fixedInstallmentAmount?: string | null,
   ): Promise<RepaymentPlanModel> {
     const current = await RepaymentPlanModel.findOne({
       where: { companyId, loanId: loan.id },
@@ -1302,6 +1493,7 @@ export class SequelizeLoansRepository {
       firstDueDate,
       frequency,
       annualInterestBps,
+      fixedInstallmentAmount,
     });
     const total = installments.reduce((sum, item) => sum + toCents(item.totalDue), 0n);
     const plan = await RepaymentPlanModel.create(
@@ -1311,7 +1503,7 @@ export class SequelizeLoansRepository {
         loanId: loan.id,
         version: (current?.version ?? 0) + 1,
         totalAmount: centsToString(total),
-        installmentCount,
+        installmentCount: installments.length,
         effectiveFrom: firstDueDate,
         status: 'ACTIVE',
         createdAt: now(),
@@ -1345,6 +1537,7 @@ export class SequelizeLoansRepository {
     idempotencyKey: string,
     installmentId: string | null,
     transaction: Transaction,
+    evidence: RepaymentEvidence = {},
   ): Promise<LoanRepaymentModel> {
     const existing = await LoanRepaymentModel.findOne({
       where: { companyId, source, idempotencyKey },
@@ -1354,7 +1547,9 @@ export class SequelizeLoansRepository {
       if (
         existing.loanId !== loanId ||
         existing.externalReference !== externalReference ||
-        toCents(existing.amount) !== toCents(amount)
+        toCents(existing.amount) !== toCents(amount) ||
+        existing.installmentId !== installmentId || existing.payrollMonth !== (evidence.payrollMonth ?? null) ||
+        existing.payrollRunId !== (evidence.payrollRunId ?? null) || existing.reason !== (evidence.reason ?? null)
       ) {
         throw new ConflictError(
           'Repayment idempotency key was already used for a different payment.',
@@ -1363,6 +1558,7 @@ export class SequelizeLoansRepository {
       return existing;
     }
     const loan = await this.requireLoan(companyId, loanId, transaction, true);
+    if (loan.status !== 'ACTIVE') throw new ConflictError('O movimento exige um empréstimo activo.');
     const cents = toCents(amount);
     if (cents <= 0n) throw new ValidationError('Repayment amount must be positive.');
     const balance = await this.balance(companyId, loan.id, loan.currency, transaction);
@@ -1378,23 +1574,32 @@ export class SequelizeLoansRepository {
         source,
         externalReference,
         idempotencyKey,
+        installmentId,
+        payrollMonth: evidence.payrollMonth ?? null,
+        payrollRunId: evidence.payrollRunId ?? null,
+        reason: evidence.reason ?? null,
         status: 'CONFIRMED',
         createdBy: actorUserId,
         createdAt: now(),
       },
       { transaction },
     );
-    await this.allocateRepayment(
-      companyId,
-      actorUserId,
-      loan,
-      repayment,
-      cents,
-      transaction,
-      installmentId,
-    );
+    if (installmentId) {
+      await this.allocateRepayment(companyId, actorUserId, loan, repayment, cents, transaction, installmentId);
+    } else {
+      const interest = toCents(balance.interest) < cents ? toCents(balance.interest) : cents;
+      await LoanLedgerEntryModel.create({
+        id: randomUUID(), companyId, loanId, installmentId: null, entryType: 'REPAYMENT',
+        principalAmount: centsToString(cents - interest), interestAmount: centsToString(interest), currency: loan.currency,
+        source: 'REPAYMENT', externalReference: repayment.id, idempotencyKey: `REPAYMENT:${repayment.id}`,
+        occurredAt: now(), createdBy: actorUserId,
+      }, { transaction });
+    }
     const updatedBalance = await this.balance(companyId, loan.id, loan.currency, transaction);
     if (updatedBalance.total === '0.00') {
+      await LoanInstallmentModel.update({ status: 'CANCELLED' }, {
+        where: { companyId, loanId, status: { [Op.in]: [...plannedStatuses] } }, transaction,
+      });
       await loan.update(
         { status: 'SETTLED', version: loan.version + 1, updatedAt: now() },
         { transaction },
@@ -1408,6 +1613,9 @@ export class SequelizeLoansRepository {
         repaymentId: repayment.id,
       });
     }
+    await this.event(transaction, companyId, loan.id, 'loans.repayment.confirmed', {
+      repaymentId: repayment.id, amount, source, installmentId, ...evidence,
+    });
     return repayment;
   }
 
@@ -1418,7 +1626,7 @@ export class SequelizeLoansRepository {
     repayment: LoanRepaymentModel,
     amount: bigint,
     transaction: Transaction,
-    onlyInstallmentId?: string | null,
+    installmentId: string,
   ): Promise<void> {
     const activePlan = await RepaymentPlanModel.findOne({
       where: { companyId, loanId: loan.id, status: 'ACTIVE' },
@@ -1432,13 +1640,15 @@ export class SequelizeLoansRepository {
         companyId,
         loanId: loan.id,
         planId: activePlan.id,
-        ...(onlyInstallmentId ? { id: onlyInstallmentId } : {}),
+        id: installmentId,
       },
       order: [['dueDate', 'ASC']],
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
-    if (onlyInstallmentId && !installments.length) throw new NotFoundError('Loan installment');
+    if (!installments.length) throw new NotFoundError('Loan installment');
+    if (!plannedStatuses.some(status => status === installments[0].status))
+      throw new ConflictError('A prestação associada deve estar planeada.');
     let remaining = amount;
     for (const installment of installments) {
       if (remaining === 0n) break;
@@ -1498,8 +1708,9 @@ export class SequelizeLoansRepository {
     let interest = 0n;
     for (const entry of entries) {
       const sign = entry.entryType === 'DISBURSEMENT' || entry.entryType === 'REVERSAL' ? 1n : -1n;
-      principal += sign * toCents(entry.principalAmount);
-      interest += sign * toCents(entry.interestAmount);
+      const magnitude = entry.entryType === 'REVERSAL' ? reversalMagnitude : toCents;
+      principal += sign * magnitude(entry.principalAmount);
+      interest += sign * magnitude(entry.interestAmount);
     }
     if (principal < 0n || interest < 0n)
       throw new ConflictError('Loan ledger balance cannot be negative.');
@@ -1524,8 +1735,9 @@ export class SequelizeLoansRepository {
     let interest = 0n;
     for (const entry of entries) {
       const sign = entry.entryType === 'REPAYMENT' ? 1n : entry.entryType === 'REVERSAL' ? -1n : 0n;
-      principal += sign * toCents(entry.principalAmount);
-      interest += sign * toCents(entry.interestAmount);
+      const magnitude = entry.entryType === 'REVERSAL' ? reversalMagnitude : toCents;
+      principal += sign * magnitude(entry.principalAmount);
+      interest += sign * magnitude(entry.interestAmount);
     }
     return {
       principal: centsToString(principal),
@@ -1543,13 +1755,13 @@ export class SequelizeLoansRepository {
       where: {
         companyId,
         employeeId,
-        status: { [Op.in]: ['ACTIVE', 'SUSPENDED', 'PENDING_DISBURSEMENT'] },
+        status: { [Op.in]: ['ACTIVE', 'SUSPENDED', ...draftLoanStatuses] },
       },
       transaction,
     });
     let total = 0n;
     for (const loan of loans) {
-      if (loan.status === 'PENDING_DISBURSEMENT') {
+      if (draftLoanStatuses.includes(loan.status)) {
         total += toCents(loan.principalAmount);
       } else {
         total += toCents(
@@ -1590,21 +1802,28 @@ export class SequelizeLoansRepository {
     if (!['LOAN', 'SALARY_ADVANCE', 'EXTRAORDINARY_ADVANCE'].includes(input.loanType)) {
       throw new ValidationError('Unsupported loan type.');
     }
-    if (!['MONTHLY', 'BIWEEKLY', 'WEEKLY'].includes(input.frequency)) {
-      throw new ValidationError('Unsupported repayment frequency.');
+    if (input.frequency !== 'MONTHLY') {
+      throw new ValidationError('O plano exige vencimentos mensais.');
     }
     if (
       !Number.isInteger(input.installmentCount) ||
       input.installmentCount < 1 ||
-      input.installmentCount > 120
+      input.installmentCount > 240
     ) {
-      throw new ValidationError('Installment count must be between 1 and 120.');
+      throw new ValidationError('Installment count must be between 1 and 240.');
     }
     if (!dateIsValid(input.firstDueDate))
       throw new ValidationError('A valid first due date is required.');
     if (!input.reason.trim()) throw new ValidationError('Application reason is required.');
     if (!Number.isInteger(input.annualInterestBps ?? 0) || (input.annualInterestBps ?? 0) < 0) {
       throw new ValidationError('Interest rate must be provided in basis points.');
+    }
+    if (input.fixedInstallmentAmount != null) {
+      const fixed = toCents(input.fixedInstallmentAmount);
+      if (fixed <= 0n || input.annualInterestBps || input.frequency !== 'MONTHLY')
+        throw new ValidationError('A prestação fixa deve ser positiva e aplica-se ao plano mensal sem juros.');
+      if (fixed * 240n < toCents(input.requestedAmount))
+        throw new ValidationError('A prestação fixa não liquida o empréstimo dentro de 240 meses.');
     }
   }
 
@@ -1613,7 +1832,9 @@ export class SequelizeLoansRepository {
       throw new ValidationError('This loan type is not enabled by the active policy.');
     if (toCents(input.requestedAmount) > toCents(policy.maxAmount))
       throw new ValidationError('Requested amount exceeds the active policy maximum.');
-    if (input.installmentCount > policy.maxInstallments)
+    const fixed = input.fixedInstallmentAmount == null ? null : toCents(input.fixedInstallmentAmount);
+    const count = fixed === null ? input.installmentCount : Number((toCents(input.requestedAmount) + fixed - 1n) / fixed);
+    if (count > policy.maxInstallments)
       throw new ValidationError('Installment count exceeds the active policy maximum.');
     if (
       (!policy.interestAllowed && (input.annualInterestBps ?? 0) !== 0) ||
@@ -1635,9 +1856,9 @@ export class SequelizeLoansRepository {
     if (
       !Number.isInteger(input.maxInstallments) ||
       input.maxInstallments < 1 ||
-      input.maxInstallments > 120
+      input.maxInstallments > 240
     ) {
-      throw new ValidationError('Policy maximum installments must be between 1 and 120.');
+      throw new ValidationError('Policy maximum installments must be between 1 and 240.');
     }
     if (
       !Number.isInteger(input.maxActiveLoans) ||

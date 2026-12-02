@@ -1,3 +1,5 @@
+import { BUSINESS_TIME_ZONE } from './business-date';
+
 /**
  * Format Utilities
  * Funções para formatar dados
@@ -10,6 +12,8 @@ export function formatCurrency(value: number, currency: string = 'KZ'): string {
   return new Intl.NumberFormat('pt-AO', {
     style: 'currency',
     currency: currency === 'KZ' ? 'AOA' : currency,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
   }).format(value);
 }
 
@@ -19,6 +23,7 @@ export function formatCurrency(value: number, currency: string = 'KZ'): string {
 export function formatDate(date: Date | string): string {
   const d = typeof date === 'string' ? new Date(date) : date;
   return d.toLocaleDateString('pt-AO', {
+    timeZone: BUSINESS_TIME_ZONE,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -31,6 +36,7 @@ export function formatDate(date: Date | string): string {
 export function formatDateTime(date: Date | string): string {
   const d = typeof date === 'string' ? new Date(date) : date;
   return d.toLocaleString('pt-AO', {
+    timeZone: BUSINESS_TIME_ZONE,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',

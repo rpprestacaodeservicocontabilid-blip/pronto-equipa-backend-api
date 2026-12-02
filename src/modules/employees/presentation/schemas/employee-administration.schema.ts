@@ -21,7 +21,7 @@ export const profileSchemas = {
   }).strict(),
   tax: z.object({
     nif: z.string().trim().regex(/^[A-Za-z0-9-]{5,30}$/).optional(),
-    socialSecurityNumber: z.string().trim().regex(/^[A-Za-z0-9-]{4,40}$/).optional(),
+    socialSecurityNumber: z.string().trim().regex(/^(?:\d{1,3}|[A-Za-z0-9-]{4,40})$/).optional(),
     taxResidence: optional(100), taxRegime: optional(100), contributionStatus: optional(100),
   }).strict(),
   emergency: rows(z.object({

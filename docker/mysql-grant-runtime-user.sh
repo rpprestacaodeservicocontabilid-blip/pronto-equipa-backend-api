@@ -29,8 +29,11 @@ views=$(mysql_cmd -e "SHOW FULL TABLES FROM \`$DB_NAME\` WHERE Table_type='VIEW'
 while IFS="$(printf '\t')" read -r table _; do
   [ -n "$table" ] || continue
   case "$table" in
-    audit_records)
+    audit_records|disciplinary_documents|disciplinary_case_revisions|cessation_preparations|administrative_legal_parameters)
       privileges='SELECT, INSERT'
+      ;;
+    disciplinary_cases|rent_preparations)
+      privileges='SELECT, INSERT, UPDATE'
       ;;
     audit_record_identities)
       continue

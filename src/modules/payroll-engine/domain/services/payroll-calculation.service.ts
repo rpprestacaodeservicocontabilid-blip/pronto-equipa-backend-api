@@ -9,7 +9,9 @@ import { Money, sumMoney } from '../value-objects/money.vo';
 import { validateInput } from '../rules/rule-validator';
 import { IncomeTaxCalculator } from '../calculators/income-tax.calculator';
 import { SocialSecurityCalculator } from '../calculators/social-security.calculator';
+import { calculateAbsenceCuts } from '../calculators/absence-deduction.calculator';
 import { hashCalculationInput, hashCalculationResult, sha256 } from './hash.service';
+import { AO_2026_ENGINE, calculateAo2026Statutory, monthlyLineIds } from '../rules/ao-2026';
 
 const inclusiveDays = (from: string, to: string): number =>
   Math.floor((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1;
@@ -28,10 +30,16 @@ export class PayrollCalculationService {
     const steps: PayrollEngineResult['trace']['steps'] = [];
     const earningLines: Array<{ code: string; amount: Money; sourceReference: string }> = [];
     const componentDeductions: Array<{ code: string; amount: Money; sourceReference: string }> = [];
+    const opening = input.monthlyOpening;
+    const monthly2026 = rules.payrollProfile === AO_2026_ENGINE;
+    const lineIds = monthly2026 ? monthlyLineIds(input) : [];
+    if ((monthly2026 || input.fullMonth) && (input.segments.length !== 1 || input.segments[0].startDate !== input.period.startDate ||
+        input.segments[0].endDate !== input.period.endDate))
+      throw new PayrollEngineError('O processamento mensal exige uma única vigência.', 'INVALID_SALARY_SEGMENT');
 
     for (const segment of input.segments) {
       const days = inclusiveDays(segment.startDate, segment.endDate);
-      const divisor =
+      const divisor = input.fullMonth || monthly2026 ? days :
         rules.laborRules.prorationBasis === 'FIXED_PERIOD_DAYS'
           ? rules.laborRules.fixedPeriodDays!
           : new Date(
@@ -50,21 +58,20 @@ export class PayrollCalculationService {
         .multiplyFraction(BigInt(days), BigInt(divisor))
         .round(mode);
       const baseCode = 'BASE_SALARY';
-      lines.push({
-        code: baseCode,
-        type: 'EARNING',
-        amount: base.toString(),
-        sourceReference: `salary:${segment.startDate}:${segment.endDate}`,
-        formula: `${segment.baseSalary} × ${days}/${divisor}`,
-      });
-      const baseReference = `salary:${segment.startDate}:${segment.endDate}`;
-      earningLines.push({ code: baseCode, amount: base, sourceReference: baseReference });
-      steps.push({
-        code: 'BASE_SALARY',
-        description: 'Base salary adjusted for the effective days in the period.',
-        amount: base.toString(),
-        formula: `${segment.baseSalary} × ${days}/${divisor}`,
-      });
+      if (opening && !base.isZero())
+        throw new PayrollEngineError('O complemento mensal não pode repetir o salário-base.', 'INVALID_MONTHLY_COMPLEMENT');
+      if (!opening) {
+        const baseReference = input.baseReference ?? `salary:${segment.startDate}:${segment.endDate}`;
+        const formula = `${segment.baseSalary} × ${days}/${divisor}`;
+        lines.push({ code: baseCode, type: 'EARNING', amount: base.toString(), sourceReference: baseReference, formula });
+        earningLines.push({ code: baseCode, amount: base, sourceReference: baseReference });
+        steps.push({
+          code: baseCode,
+          description: 'Base salary adjusted for the effective days in the period.',
+          amount: base.toString(),
+          formula,
+        });
+      }
       for (const component of segment.components) {
         let periodicAmount = Money.parse(component.amount);
         switch (component.frequency ?? 'MONTHLY') {
@@ -124,21 +131,43 @@ export class PayrollCalculationService {
       }
     }
 
+    if (input.christmas) {
+      const { id, code, amount } = input.christmas;
+      const sourceReference = `payroll-christmas:${id}`;
+      lines.push({ code, type: 'EARNING', amount: Money.parse(amount).toString(), sourceReference });
+      earningLines.push({ code, amount: Money.parse(amount), sourceReference });
+      steps.push({ code: 'CHRISTMAS', description: 'Complemento de Natal confirmado na preparação.', amount });
+    }
     this.calculateTimeAdjustments(input, lines, earningLines, steps, rules);
     const gross = sumMoney(earningLines.map((line) => line.amount)).round(mode);
-    const contribution = this.socialSecurity.calculate(
-      gross,
-      earningLines,
+    const monthlyEarnings = [...(opening?.earnings.map(item => ({
+      code: item.code, amount: Money.parse(item.amount),
+    })) ?? []), ...earningLines];
+    const monthlyGross = sumMoney(monthlyEarnings.map(line => line.amount)).round(mode);
+    const profile = monthly2026 ? calculateAo2026Statutory(monthlyEarnings, input.regime!) : null;
+    const monthlyContribution = profile?.contribution ?? this.socialSecurity.calculate(
+      monthlyGross,
+      monthlyEarnings,
       rules.socialSecurityRules,
       mode,
     );
+    const difference = (total: Money, previous: string | undefined, signed = false) => {
+      const amount = previous === undefined ? total : total.subtract(Money.parse(previous));
+      if (!signed && amount.isNegative()) throw new PayrollEngineError('A retenção anterior exige reconciliação.', 'INVALID_MONTHLY_COMPLEMENT');
+      return amount;
+    };
+    const contribution = {
+      base: monthlyContribution.base,
+      employee: difference(monthlyContribution.employee, opening?.inssEmployee),
+      employer: difference(monthlyContribution.employer, opening?.inssEmployer),
+    };
     if (!contribution.employee.isZero())
       lines.push({
         code: 'INSS_EMPLOYEE',
         type: 'DEDUCTION',
         amount: contribution.employee.toString(),
         sourceReference: `legal:${rules.ruleSetId}:${rules.version}`,
-        formula: `${contribution.base.toString()} × ${rules.socialSecurityRules.employeeRate}`,
+        formula: `${contribution.base.toString()} × ${profile?.employeeRate ?? rules.socialSecurityRules.employeeRate}`,
       });
     if (!contribution.employer.isZero())
       lines.push({
@@ -152,22 +181,23 @@ export class PayrollCalculationService {
       code: 'SOCIAL_SECURITY',
       description: 'Employee and employer contributions from the versioned contribution base.',
       amount: contribution.employee.toString(),
-      formula: `base ${contribution.base.toString()}; employee ${rules.socialSecurityRules.employeeRate}; employer ${rules.socialSecurityRules.employerRate}`,
+      formula: `base ${contribution.base.toString()}; employee ${profile?.employeeRate ?? rules.socialSecurityRules.employeeRate}; employer ${rules.socialSecurityRules.employerRate}`,
     });
 
-    const incomeTax = this.tax.calculate(
-      earningLines,
+    const monthlyTax = profile?.tax ?? this.tax.calculate(
+      monthlyEarnings,
       rules.incomeTaxRules,
-      contribution.employee,
+      monthlyContribution.employee,
       mode,
     );
+    const incomeTax = { ...monthlyTax, tax: difference(monthlyTax.tax, opening?.irt, monthly2026) };
     if (!incomeTax.tax.isZero())
       lines.push({
         code: 'IRT',
         type: 'DEDUCTION',
         amount: incomeTax.tax.toString(),
         sourceReference: `legal:${rules.ruleSetId}:${rules.version}`,
-        formula: `taxable base ${incomeTax.taxable.toString()}; brackets ${rules.incomeTaxRules.brackets.length}`,
+          formula: `taxable base ${incomeTax.taxable.toString()}; brackets ${rules.incomeTaxRules.brackets.length}`,
       });
     steps.push({
       code: 'INCOME_TAX',
@@ -197,20 +227,36 @@ export class PayrollCalculationService {
       message: 'An unauthorised deduction was excluded from this calculation.',
       sourceReference: item.sourceReference,
     }));
-    let available = gross.subtract(statutory).max(Money.zero());
     const protectedNet = Money.parse(rules.deductionRules.protectedNetAmount ?? '0');
-    available = available.subtract(protectedNet).max(Money.zero());
+    let available = monthlyGross.subtract(monthlyContribution.employee).subtract(monthlyTax.tax)
+      .subtract(protectedNet).max(Money.zero());
     if (rules.deductionRules.maxPercentageOfGross) {
-      const percentageLimit = gross
+      const percentageLimit = monthlyGross
         .multiplyRate(rules.deductionRules.maxPercentageOfGross)
         .round(mode);
       available = available.min(percentageLimit);
     }
+    if (opening)
+      available = available.subtract(Money.parse(opening.otherDeductions)).max(Money.zero())
+        .min(gross.subtract(statutory).max(Money.zero()));
+    const priorOther = Money.parse(opening?.otherDeductions ?? '0');
+    const deductionLimit = (input.simulation ? gross.subtract(statutory) :
+      monthlyGross.subtract(monthlyContribution.employee).subtract(monthlyTax.tax))
+      .max(Money.zero()).multiplyRate('0.25').round('DOWN');
+    if (monthly2026) {
+      const used = input.simulation ? Money.zero() : priorOther;
+      if (used.compare(deductionLimit) > 0)
+        throw new PayrollEngineError('Os descontos já confirmados excedem o limite mensal.', 'EXACT_DEDUCTION_EXCEEDS_LIMIT');
+      available = deductionLimit.subtract(used).min(gross.subtract(statutory).max(Money.zero()));
+    }
     for (const item of authorizedRequested) {
+      const exact = 'exact' in item && item.exact === true;
       if (
         rules.deductionRules.allowedCategories &&
         !rules.deductionRules.allowedCategories.includes(item.category)
       ) {
+        if (exact || monthly2026) throw new PayrollEngineError('A política salarial não autoriza este desconto integral.',
+          'EXACT_DEDUCTION_EXCEEDS_LIMIT');
         issues.push({
           severity: 'WARNING',
           code: 'DEDUCTION_CATEGORY_NOT_ALLOWED',
@@ -220,6 +266,9 @@ export class PayrollCalculationService {
         continue;
       }
       const requested = Money.parse(item.requestedAmount).round(mode);
+      if ((exact && requested.isZero()) || ((exact || monthly2026) && requested.compare(available) > 0))
+        throw new PayrollEngineError('Os descontos excedem o limite mensal disponível.',
+          'EXACT_DEDUCTION_EXCEEDS_LIMIT');
       if (requested.isNegative())
         throw new PayrollEngineError(
           'Requested deductions cannot be negative.',
@@ -271,6 +320,9 @@ export class PayrollCalculationService {
       lines.filter((line) => line.type === 'EMPLOYER_COST').map((line) => Money.parse(line.amount)),
     ).round(mode);
     const totalEmployerCost = gross.add(employerCosts).round(mode);
+    if (!lines.length && opening) lines.push({
+      code: 'MONTHLY_COMPLEMENT', type: 'EARNING', amount: '0.00', sourceReference: 'monthly-complement',
+    });
     this.reconcile(lines, gross, totalDeductions, net, employerCosts);
 
     const { inputHash, calculationInputHash, ...payload } = input;
@@ -298,6 +350,15 @@ export class PayrollCalculationService {
       netAmount: net.toString(),
       employerCostsAmount: employerCosts.toString(),
       totalEmployerCost: totalEmployerCost.toString(),
+      ...(input.simulation ? { simulation: true as const } : {}),
+      ...(profile ? { monthly: {
+        regime: input.regime!, ...(opening ? { opening } : {}), gross: monthlyGross.toString(),
+        inssBase: monthlyContribution.base.toString(), irtSubject: monthlyTax.base.toString(),
+        irtBase: monthlyTax.taxable.toString(), inssEmployee: monthlyContribution.employee.toString(),
+        inssEmployer: monthlyContribution.employer.toString(), irt: monthlyTax.tax.toString(),
+        deductionLimit: deductionLimit.toString(), otherDeductions: priorOther.add(otherDeductions).toString(),
+        lineCount: lineIds.length, lineIds,
+      } } : {}),
       currency: input.currency,
       lines,
       issues,
@@ -393,6 +454,19 @@ export class PayrollCalculationService {
     steps: PayrollEngineResult['trace']['steps'],
     rules: PayrollLegalRuleSet,
   ) {
+    const absencePlan = input.attendance?.absencePlan;
+    if (absencePlan?.minutes && (absencePlan.month !== input.period.startDate.slice(0, 7) ||
+        absencePlan.month !== input.period.endDate.slice(0, 7) || input.attendance?.absences?.length))
+      throw new PayrollEngineError('Plano de faltas incompatível com o período ou duplicado.', 'INVALID_ABSENCE_PLAN');
+    if (absencePlan?.alreadyApplied && !input.monthlyOpening)
+      throw new PayrollEngineError('O desconto anterior exige a memória do fecho mensal.', 'INVALID_ABSENCE_PLAN');
+    if (absencePlan && !absencePlan.alreadyApplied) {
+      for (const cut of calculateAbsenceCuts(absencePlan, input.segments, rules.roundingPolicy.mode)) {
+        this.reduceEarning(cut.code, cut.amount, lines, earnings);
+        steps.push({ code: cut.step, description: 'Redução de remuneração por faltas conferidas.',
+          amount: cut.amount.toString(), formula: cut.formula });
+      }
+    }
     if (rules.laborRules.maximumDailyOvertimeHours) {
       const dailyHours = new Map<string, Money>();
       for (const item of input.attendance?.overtime ?? []) {
@@ -415,25 +489,7 @@ export class PayrollCalculationService {
     for (const absence of input.attendance?.absences ?? []) {
       const amount = Money.parse(absence.amount).round(rules.roundingPolicy.mode);
       if (amount.isZero()) continue;
-      let remaining = amount;
-      for (let index = lines.length - 1; index >= 0 && !remaining.isZero(); index--) {
-        const line = lines[index];
-        if (line.type !== 'EARNING' || line.code !== 'BASE_SALARY') continue;
-        const lineAmount = Money.parse(line.amount);
-        const reduction = lineAmount.min(remaining);
-        const adjusted = lineAmount.subtract(reduction);
-        line.amount = adjusted.toString();
-        const earning = earnings.find(
-          (item) => item.code === line.code && item.sourceReference === line.sourceReference,
-        );
-        if (earning) earning.amount = adjusted;
-        remaining = remaining.subtract(reduction);
-      }
-      if (!remaining.isZero())
-        throw new PayrollEngineError(
-          'Absence adjustment exceeds the salary earned in the period.',
-          'ABSENCE_EXCEEDS_EARNINGS',
-        );
+      this.reduceEarning('BASE_SALARY', amount, lines, earnings);
       steps.push({
         code: absence.code,
         description: `Absence adjustment applied to base remuneration (${absence.authorized ? 'authorised' : 'unjustified'} occurrence).`,
@@ -488,6 +544,27 @@ export class PayrollCalculationService {
       });
       earnings.push({ code: night.code, amount, sourceReference: night.sourceReference });
     }
+  }
+
+  private reduceEarning(
+    code: string, amount: Money, lines: PayrollCalculationLine[],
+    earnings: Array<{ code: string; amount: Money; sourceReference: string }>,
+  ) {
+    let remaining = amount;
+    for (let index = lines.length - 1; index >= 0 && !remaining.isZero(); index--) {
+      const line = lines[index];
+      if (line.type !== 'EARNING' || line.code !== code) continue;
+      const earned = Money.parse(line.amount);
+      const reduction = earned.min(remaining);
+      const adjusted = earned.subtract(reduction);
+      line.amount = adjusted.toString();
+      const earning = earnings.find(item => item.code === code && item.sourceReference === line.sourceReference);
+      if (earning) earning.amount = adjusted;
+      remaining = remaining.subtract(reduction);
+    }
+    if (!remaining.isZero()) throw new PayrollEngineError(
+      `O desconto de faltas excede a remuneração da rubrica ${code}.`, 'ABSENCE_EXCEEDS_EARNINGS',
+    );
   }
 
   private reconcile(

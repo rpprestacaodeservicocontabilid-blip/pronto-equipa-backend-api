@@ -3,13 +3,15 @@
 ## Desenvolvimento
 
 1. Copie `.env.example` para `.env`.
-2. Inicie MySQL, Redis e a API:
+2. Inicie MySQL, Redis e a API. O serviço `migrations` aplica as alterações pendentes antes de iniciar a API:
 
    ```powershell
-   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build --wait --wait-timeout 420
    ```
 
    A API fica em `http://localhost:3333`. MySQL e Redis só publicam portas no loopback; RabbitMQ é opcional com `--profile messaging`.
+
+   Repita o comando após adicionar uma migração. Consulte os resultados com `docker compose -f docker-compose.yml -f docker-compose.dev.yml logs migrations`.
 
 ## Preparar segredos de produção
 

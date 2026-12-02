@@ -1,4 +1,4 @@
-import { ConflictError } from '../../../../shared/errors/app.error';
+import { AppError, ConflictError } from '../../../../shared/errors/app.error';
 import { PaymentsApplicationService } from '../use-cases/payments-application.service';
 
 interface PreparedInstructionRecord {
@@ -42,18 +42,19 @@ export class PreparedPayrollInstructionsHandler {
       ) {
         throw new ConflictError('Invalid payroll payment-instructions event record.');
       }
-      created.push(
-        await this.payments.createInstruction(companyId, actorUserId, {
+      try {
+        created.push(await this.payments.createInstruction(companyId, actorUserId, {
           payrollResultId: record.data.resultId,
           employeeId: record.employeeId,
           amount: record.data.amount,
           currency: record.data.currency,
-          paymentType: 'REGULAR_SALARY',
           method: 'BANK_TRANSFER',
           idempotencyKey: record.key,
           reason: record.data.reference,
-        }),
-      );
+        }));
+      } catch (error) {
+        if (!(error instanceof AppError && error.code === 'PAYROLL_ANNULLED')) throw error;
+      }
     }
     return { imported: created.length, instructions: created };
   }

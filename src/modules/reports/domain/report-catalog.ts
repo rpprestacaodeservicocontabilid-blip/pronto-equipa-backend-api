@@ -182,11 +182,14 @@ export const REPORT_PERMISSION: Record<ReportDomain, string> = {
 // Existing codes remain available to API consumers.
 export const WORKSPACE_REPORT_FILTERS: Record<string, readonly string[]> = {
   'RPT-HR-001': ['from', 'to', 'employeeId', 'departmentId', 'status'],
+  'RPT-HR-002': ['employeeId', 'departmentId', 'status'],
   'RPT-HR-003': ['from', 'to', 'employeeId', 'departmentId'],
   'RPT-HR-004': ['from', 'to', 'employeeId', 'departmentId'],
   'RPT-CTR-001': ['from', 'to', 'employeeId', 'departmentId'],
+  'RPT-CTR-002': ['from', 'to', 'employeeId', 'departmentId', 'days'],
   'RPT-CTR-005': ['from', 'to', 'employeeId', 'departmentId', 'status'],
   'RPT-ATT-001': ['from', 'to', 'employeeId', 'departmentId'],
+  'RPT-ATT-004': ['from', 'to', 'employeeId', 'departmentId', 'status'],
   'RPT-LEV-001': ['from', 'to', 'employeeId', 'departmentId', 'status'],
   'RPT-LEV-002': ['from', 'to', 'employeeId', 'departmentId'],
   'RPT-PAY-002': ['from', 'to', 'employeeId', 'departmentId'],

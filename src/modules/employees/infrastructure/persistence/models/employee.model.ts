@@ -13,6 +13,12 @@ export interface EmployeeAttributes {
   phone: string | null;
   admissionDate: Date;
   departmentId: number | null;
+  organizationDepartmentId: string | null;
+  jobFunctionId: string | null;
+  costCenterId: string | null;
+  workEstablishmentId: string | null;
+  archivedAt: Date | null;
+  normalAbsenceDayMinutes: number | null;
   jobTitle: string | null;
   jobCategory: string | null;
   status: string;
@@ -28,6 +34,7 @@ export class EmployeeModel
     Optional<
       EmployeeAttributes,
       'id' | 'status' | 'terminationDate' | 'terminationReason' | 'createdAt' | 'updatedAt'
+      | 'organizationDepartmentId' | 'jobFunctionId' | 'costCenterId' | 'workEstablishmentId' | 'archivedAt' | 'normalAbsenceDayMinutes'
     >
   >
   implements EmployeeAttributes
@@ -43,6 +50,12 @@ export class EmployeeModel
   declare phone: string | null;
   declare admissionDate: Date;
   declare departmentId: number | null;
+  declare organizationDepartmentId: string | null;
+  declare jobFunctionId: string | null;
+  declare costCenterId: string | null;
+  declare workEstablishmentId: string | null;
+  declare archivedAt: Date | null;
+  declare normalAbsenceDayMinutes: number | null;
   declare jobTitle: string | null;
   declare jobCategory: string | null;
   declare status: string;
@@ -69,6 +82,12 @@ EmployeeModel.init(
     phone: { type: DataTypes.STRING(40), allowNull: true },
     admissionDate: { type: DataTypes.DATEONLY, allowNull: false },
     departmentId: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true },
+    organizationDepartmentId: { type: DataTypes.UUID, allowNull: true },
+    jobFunctionId: { type: DataTypes.UUID, allowNull: true },
+    costCenterId: { type: DataTypes.UUID, allowNull: true },
+    workEstablishmentId: { type: DataTypes.UUID, allowNull: true },
+    archivedAt: { type: DataTypes.DATE, allowNull: true },
+    normalAbsenceDayMinutes: { type: DataTypes.INTEGER, allowNull: true },
     jobTitle: { type: DataTypes.STRING(150), allowNull: true },
     jobCategory: { type: DataTypes.STRING(100), allowNull: true },
     status: { type: DataTypes.STRING(30), allowNull: false, defaultValue: 'ACTIVE' },

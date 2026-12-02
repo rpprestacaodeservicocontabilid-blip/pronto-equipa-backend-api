@@ -3,6 +3,7 @@ import { LeaveReportsUseCase } from '../../application/use-cases/leave-reports.u
 import { ManageLeaveAccountsUseCase } from '../../application/use-cases/manage-leave-accounts.use-case';
 import { ManageLeavePlanningUseCase } from '../../application/use-cases/manage-leave-planning.use-case';
 import { ManageLeaveRequestsUseCase } from '../../application/use-cases/manage-leave-requests.use-case';
+import { balanceQuerySchema, suggestDaysQuerySchema } from '../schemas/leave.schema';
 import {
   AccrueEntitlementInput,
   AdjustBalanceInput,
@@ -67,7 +68,7 @@ export class LeaveController {
   async getBalance(req: Request, res: Response): Promise<void> {
     const companyId = this.companyId(res);
     if (companyId === null) return;
-    const data = await this.accounts.getBalance(companyId, req.params.id);
+    const data = await this.accounts.getBalance(companyId, req.params.id, balanceQuerySchema.parse(req.query).year);
     res.status(200).json({ success: true, data });
   }
 
@@ -138,6 +139,14 @@ export class LeaveController {
     const body = req.body as CreateLeaveInput;
     const data = await this.requests.create({ ...context, ...body });
     res.status(201).json({ success: true, data });
+  }
+
+  async suggestDays(req: Request, res: Response): Promise<void> {
+    const companyId = this.companyId(res);
+    if (companyId === null) return;
+    const { startDate, endDate } = suggestDaysQuerySchema.parse(req.query);
+    const data = await this.requests.suggestDays(companyId, startDate, endDate);
+    res.status(200).json({ success: true, data });
   }
 
   async getRequest(req: Request, res: Response): Promise<void> {

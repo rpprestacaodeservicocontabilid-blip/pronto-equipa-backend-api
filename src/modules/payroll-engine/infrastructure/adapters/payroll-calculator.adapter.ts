@@ -13,6 +13,10 @@ import {
 import { PayrollCalculatorPort } from '../../domain/contracts/payroll-engine.contract';
 import { CalculatePayrollUseCase } from '../../application/use-cases/calculate-payroll.use-case';
 import { hashCalculationInput } from '../../domain/services/hash.service';
+import { isChristmas } from '../../../salary-structure/domain/recurring-allowance';
+import { loanMovementReference, PayrollLoanMovement } from '../../../loans/domain/payroll-loan-movement';
+import { AO_2026_ENGINE, type PayrollRegime } from '../../domain/rules/ao-2026';
+import type { MonthlyRubric } from '../../../payroll/domain/payroll-preparation';
 
 const record = (value: unknown, name: string): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -30,6 +34,7 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
   constructor(
     private readonly engine: PayrollCalculatorPort = new CalculatePayrollUseCase(),
     private readonly engineVersion = PAYROLL_ENGINE_VERSION,
+    private readonly requireMonthlyProfile = false,
   ) {}
 
   async calculate(snapshot: PayrollInputSnapshot): Promise<PayrollCalculationResult> {
@@ -39,16 +44,35 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
       engineData.legalRules ?? data.legalRules,
       'legal rules',
     ) as unknown as PayrollLegalRuleSet;
-    const segments = Array.isArray(engineData.segments)
+    const monthlyOpening = data.monthlyOpening as PayrollEngineInput['monthlyOpening'];
+    const profile = legal.payrollProfile === AO_2026_ENGINE;
+    if (this.requireMonthlyProfile && !profile)
+      throw new PayrollEngineError('Revalide o processamento com as regras mensais de 2026 publicadas.', 'INVALID_RULE_SET');
+    const version = profile ? AO_2026_ENGINE : this.engineVersion;
+    const salarySegments = Array.isArray(engineData.segments) && !profile
       ? (engineData.segments as PayrollEngineInput['segments'])
-      : this.resolveSalarySegments(data);
-    const currency = String(engineData.currency ?? this.resolveCurrency(data));
+      : this.resolveSalarySegments(data, Boolean(monthlyOpening));
+    const christmas = data.christmas as PayrollEngineInput['christmas'] | null | undefined;
+    const rubrics = (data.monthlyRubrics as MonthlyRubric[] | undefined) ?? [];
+    if (rubrics.length && !profile)
+      throw new PayrollEngineError('As rubricas manuais exigem o perfil mensal de 2026.', 'INVALID_RULE_SET');
+    const segments = salarySegments.map((segment, index) => ({
+      ...segment,
+      components: [
+        ...segment.components.filter(component => !christmas || !isChristmas(component.code)),
+        ...(index === 0 ? rubrics.map(item => ({
+          code: item.code, amount: item.amount, evidence: item.evidence, sourceReference: `monthly-rubric:${item.id}`,
+          kind: item.code === 'VOLUNTARY_DEDUCTION' ? 'DEDUCTION' as const : 'EARNING' as const,
+        })) : []),
+      ],
+    }));
+    const currency = String(engineData.currency ?? (monthlyOpening ? 'AOA' : this.resolveCurrency(data)));
     if (currency !== 'AOA')
       throw new PayrollEngineError(
         'Payroll engine only accepts AOA calculation snapshots.',
         'INVALID_CURRENCY',
       );
-    if (engineData.engineVersion !== undefined && engineData.engineVersion !== this.engineVersion)
+    if (engineData.engineVersion !== undefined && engineData.engineVersion !== version)
       throw new PayrollEngineError(
         'The engine version pinned to this snapshot differs from the available engine.',
         'ENGINE_VERSION_MISMATCH',
@@ -59,13 +83,22 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
       payrollRunId: snapshot.payrollRunId,
       period: snapshot.period,
       currency: 'AOA',
-      engineVersion: this.engineVersion,
+      engineVersion: version,
       legalRules: legal,
       expectedLegalRuleSetVersion: snapshot.legalRuleSetVersion,
       segments,
-      ...(engineData.attendance
-        ? { attendance: engineData.attendance as PayrollEngineInput['attendance'] }
-        : {}),
+      ...(profile ? {
+        regime: data.payrollRegime as PayrollRegime,
+        ...(typeof data.baseReference === 'string' ? { baseReference: data.baseReference } : {}),
+        ...(data.runType === 'SIMULATION' ? { simulation: true as const } : {}),
+      } : {}),
+      ...(Array.isArray(data.monthClosingRunIds) ? { fullMonth: true as const } : {}),
+      ...(monthlyOpening ? { monthlyOpening } : {}),
+      ...(christmas ? { christmas } : {}),
+      ...(engineData.attendance || data.absencePlan ? { attendance: {
+        ...(engineData.attendance as PayrollEngineInput['attendance']),
+        ...(data.absencePlan ? { absencePlan: data.absencePlan as NonNullable<PayrollEngineInput['attendance']>['absencePlan'] } : {}),
+      } } : {}),
       deductions: [
         ...((engineData.deductions as PayrollEngineInput['deductions']) ?? []),
         ...this.resolveLoanDeductions(data),
@@ -92,10 +125,17 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
       issues: result.issues,
       calculationTrace: result.trace as unknown as Record<string, unknown>,
       lines: result.lines,
+      ...(result.monthly ? { monthly: result.monthly } : {}),
+      ...(profile ? {
+        contributionBase: result.contributionBase, taxableAmount: result.taxableAmount,
+        employeeSocialSecurity: result.employeeSocialSecurity, employerSocialSecurity: result.employerSocialSecurity,
+        incomeTax: result.incomeTax, otherDeductions: result.otherDeductions, totalEmployerCost: result.totalEmployerCost,
+      } : {}),
+      ...(result.simulation ? { simulation: result.simulation } : {}),
     };
   }
 
-  private resolveSalarySegments(data: Record<string, unknown>): PayrollEngineInput['segments'] {
+  private resolveSalarySegments(data: Record<string, unknown>, complement: boolean): PayrollEngineInput['segments'] {
     if (!Array.isArray(data.segments))
       throw new PayrollEngineError('Salary history segments are missing.', 'MISSING_SALARY');
     return data.segments.map((item) => {
@@ -134,11 +174,12 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
           amount,
           kind: type === 'DEDUCTION' ? 'DEDUCTION' : 'EARNING',
           sourceReference,
+          ...(typeof component.evidence === 'string' ? { evidence: component.evidence } : {}),
           frequency:
             frequency as PayrollEngineInput['segments'][number]['components'][number]['frequency'],
         });
       }
-      if (!baseSalary)
+      if (!baseSalary && !complement)
         throw new PayrollEngineError(
           'Base salary is missing from the resolved salary snapshot.',
           'MISSING_SALARY',
@@ -146,7 +187,7 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
       return {
         startDate: text(segment.startDate, 'salary segment start date'),
         endDate: text(segment.endDate, 'salary segment end date'),
-        baseSalary,
+        baseSalary: baseSalary ?? '0.00',
         components,
       };
     });
@@ -174,6 +215,17 @@ export class PayrollCalculatorAdapter implements PayrollWorkflowCalculatorPort {
   private resolveLoanDeductions(
     data: Record<string, unknown>,
   ): NonNullable<PayrollEngineInput['deductions']> {
+    if (Array.isArray(data.automaticLoanDeductions)) {
+      const movements = data.automaticLoanDeductions as PayrollLoanMovement[];
+      const carried = Array.isArray(data.carriedLoanDeductions)
+        ? data.carriedLoanDeductions as Array<{ sourceReference: string; amount: string }> : [];
+      return [
+        ...movements.map(item => ({ code: `LOAN_${item.kind}_${item.id}`, requestedAmount: item.amount,
+          priority: 100, sourceReference: loanMovementReference(item), authorized: true, category: 'LOAN', exact: true })),
+        ...carried.map(item => ({ code: `LOAN_CARRIED_${item.sourceReference}`, requestedAmount: item.amount,
+          priority: 100, sourceReference: `loan-carried:${item.sourceReference}`, authorized: true, category: 'LOAN', exact: true })),
+      ];
+    }
     if (!Array.isArray(data.loanDeductions)) return [];
     return data.loanDeductions.map((item) => {
       const deduction = record(item, 'loan deduction');

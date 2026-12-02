@@ -13,8 +13,8 @@ export interface LeaveRequestPeriodProps {
 }
 
 /**
- * Segmento de datas de um pedido de férias, com a duração já
- * calculada segundo o calendário laboral (RN-016).
+ * Segmento de datas de um pedido de férias com a duração solicitada.
+ * O calendário laboral fornece a sugestão inicial.
  *
  * Um pedido pode conter vários segmentos (fraccionamento).
  */

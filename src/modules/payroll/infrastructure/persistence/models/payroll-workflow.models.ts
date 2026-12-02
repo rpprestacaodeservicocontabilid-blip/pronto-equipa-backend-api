@@ -53,22 +53,26 @@ export const PayrollItem = define('payroll_batch_items');
 export const PayrollIssue = define('payroll_validation_issues');
 export const PayrollApproval = define('payroll_approvals');
 export const PayrollClosing = define('payroll_closings');
+export const PayrollAnnulment = define('payroll_annulments');
 export const PayrollAdjustment = define('payroll_adjustments');
 export const PayrollInstruction = define('payroll_payment_instructions');
 export const PayrollPolicy = define('payroll_policies');
 export const PayrollLine = define('payroll_result_lines');
 export const PayrollCalculation = define('payroll_calculation_snapshots');
 export const PayrollExport = define('payroll_exports');
+export const PayrollPreparation = define('payroll_preparations');
 export const PAYROLL_WORKFLOW_MODELS = [
   PayrollBatch,
   PayrollItem,
   PayrollIssue,
   PayrollApproval,
   PayrollClosing,
+  PayrollAnnulment,
   PayrollAdjustment,
   PayrollInstruction,
   PayrollPolicy,
   PayrollLine,
   PayrollCalculation,
   PayrollExport,
+  PayrollPreparation,
 ];

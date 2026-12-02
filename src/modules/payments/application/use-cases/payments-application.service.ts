@@ -33,7 +33,7 @@ export type {
 } from '../../domain/payments.contracts';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'crypto';
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
-import { ConflictError, NotFoundError } from '../../../../shared/errors/app.error';
+import { AppError, ConflictError, NotFoundError } from '../../../../shared/errors/app.error';
 
 import {
   PaymentProviderPort,
@@ -92,7 +92,6 @@ export class PaymentsApplicationService {
   private readonly bankAccounts: CompanyBankAccount[] = [];
   private readonly providerConfigurations: ProviderConfiguration[] = [];
   private readonly reconciliations: PaymentReconciliation[] = [];
-  private readonly returns: PaymentReturn[] = [];
   // Provider adapters are deliberately not fabricated. Add a real adapter before enabling execution.
   constructor(
     private readonly audit: AuditRecorderPort,
@@ -130,6 +129,8 @@ export class PaymentsApplicationService {
     if (!payrollResult) throw new NotFoundError('Closed payroll result');
     const result = payrollResult as any;
     const run = await this.sources.runs.findOne({ where: { companyId, id: result.runId } });
+    if (run?.status === 'ANNULLED')
+      throw new AppError('A folha foi anulada.', 409, 'PAYROLL_ANNULLED');
     if (!run || run.status !== 'CLOSED' || run.runType === 'SIMULATION') {
       throw new ConflictError(
         'Payment instructions can only be created from a closed, non-simulation payroll run.',
@@ -713,6 +714,8 @@ export class PaymentsApplicationService {
     }>;
     for (const item of batch.items) {
       const instruction = await this.getInstruction(companyId, item.instructionId);
+      if (instruction.status === 'CANCELLED')
+        throw new ConflictError('O lote contém uma instrução cancelada. Prepare um novo lote.');
       const beneficiary = await this.loadBeneficiary(companyId, instruction.id);
       if (!beneficiary)
         throw new ConflictError(
@@ -1099,55 +1102,36 @@ export class PaymentsApplicationService {
     transactionId: string,
     input: { amount: number | string; currency?: string; reason: string },
   ) {
-    const transaction = await this.getTransaction(companyId, transactionId);
     const amount = this.normalizeAmount(input.amount);
-    const currency = (input.currency ?? transaction.currency).toUpperCase();
-    if (currency !== transaction.currency)
-      throw new ConflictError('A return must use the original payment currency.');
-    const existingReturns = await this.persistence.return.findAll({
-      where: { companyId, transactionId },
+    const record = await this.persistence.withCompany(companyId, async context => {
+      const movement = await this.persistence.transaction.findOne({
+        where: { companyId, id: transactionId }, transaction: context, forUpdate: true,
+      });
+      if (!movement) throw new NotFoundError('Payment transaction');
+      if (!movement.settledAt || !['SETTLED', 'RECONCILED', 'PARTIALLY_SETTLED'].includes(movement.status))
+        throw new ConflictError('O estorno exige um pagamento liquidado e comprovado.');
+      const currency = (input.currency ?? movement.currency).toUpperCase();
+      if (currency !== movement.currency) throw new ConflictError('A return must use the original payment currency.');
+      const existingReturns = await this.persistence.return.findAll({ where: { companyId, transactionId }, transaction: context });
+      const asCents = (value: string) => BigInt(this.normalizeAmount(value).replace('.', ''));
+      const returned = existingReturns.reduce((sum, row) => sum + asCents(String(row.amount)), 0n);
+      const original = asCents(movement.amount);
+      const next = asCents(amount);
+      if (next <= 0n || returned + next > original)
+        throw new ConflictError('Return amount must be positive and cannot exceed the remaining settled amount.');
+      const record: PaymentReturn = { id: randomUUID(), companyId, transactionId, amount, currency,
+        reason: input.reason, returnedAt: new Date().toISOString() };
+      const status = returned + next === original ? 'RETURNED' : 'PARTIALLY_SETTLED';
+      await this.persistence.return.create({ ...record, providerReference: movement.providerReference }, { transaction: context });
+      await this.persistence.update(movement, { status }, { transaction: context });
+      const order = await this.persistence.order.findOne({ where: { companyId, id: movement.orderId }, transaction: context });
+      if (order) {
+        await this.persistence.update(order, { status }, { transaction: context });
+        await this.persistence.instruction.updateWhere({ status },
+          { where: { companyId, id: order.instructionId }, transaction: context });
+      }
+      return record;
     });
-    const returned = existingReturns.reduce(
-      (sum, row) => sum + BigInt(this.normalizeAmount(String(row.amount)).replace('.', '')),
-      0n,
-    );
-    const original = BigInt(this.normalizeAmount(transaction.amount).replace('.', ''));
-    const next = BigInt(amount.replace('.', ''));
-    if (next <= 0n || returned + next > original)
-      throw new ConflictError(
-        'Return amount must be positive and cannot exceed the unpaid transaction balance.',
-      );
-    const record: PaymentReturn = {
-      id: randomUUID(),
-      companyId,
-      transactionId,
-      amount,
-      currency,
-      reason: input.reason,
-      returnedAt: new Date().toISOString(),
-    };
-
-    this.returns.push(record);
-    transaction.status = returned + next === original ? 'RETURNED' : 'PARTIALLY_SETTLED';
-    transaction.updatedAt = new Date().toISOString();
-    await this.persistence.return.create({
-      ...record,
-      providerReference: transaction.providerReference,
-    });
-    await this.persistence.transaction.updateWhere(
-      { status: transaction.status, updatedAt: new Date() },
-      { where: { companyId, id: transactionId } },
-    );
-    const order = await this.persistence.order.findOne({
-      where: { companyId, id: transaction.orderId },
-    });
-    if (order) {
-      await this.persistence.update(order, { status: transaction.status, updatedAt: new Date() });
-      await this.persistence.instruction.updateWhere(
-        { status: transaction.status, updatedAt: new Date() },
-        { where: { companyId, id: order.instructionId } },
-      );
-    }
 
     await this.audit.record({
       companyId,

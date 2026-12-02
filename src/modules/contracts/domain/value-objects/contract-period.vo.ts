@@ -19,8 +19,8 @@ export class ContractPeriod {
     if (!isDateOnly(startDate) || (endDate !== null && !isDateOnly(endDate))) {
       throw new ValidationError('Contract dates must be valid calendar dates.');
     }
-    if (endDate !== null && endDate <= startDate) {
-      throw new ValidationError('Contract end date must be after its start date.');
+    if (endDate !== null && endDate < startDate) {
+      throw new ValidationError('Contract end date cannot precede its start date.');
     }
     return new ContractPeriod(startDate, endDate);
   }

@@ -11,6 +11,8 @@ import {
   holdSchema,
   categorySchema,
   policySchema,
+  uuidSchema,
+  validityListSchema,
 } from '../schemas/documents.schema';
 export class DocumentsController {
   constructor(private readonly service: DocumentsApplicationService) {}
@@ -48,7 +50,7 @@ export class DocumentsController {
   async createVersion(req: Request, res: Response) {
     const c = this.context(req, res);
     if (!c) return;
-    const input = uploadSchema.omit({ documentId: true }).parse({
+    const input = uploadSchema.omit({ documentId: true }).extend({ previousVersionId: uuidSchema.optional() }).parse({
       ...req.body,
       idempotencyKey: req.body?.idempotencyKey || req.header('Idempotency-Key'),
     });
@@ -114,6 +116,12 @@ export class DocumentsController {
     if (!c) return;
     res.json({ success: true, data: await this.service.get(c.companyId, req.params.id) });
   }
+  async identificationAlerts(req: Request, res: Response) {
+    const c = this.context(req, res);
+    if (!c) return;
+    res.json({ success: true,
+      data: await this.service.identificationAlerts(c.companyId, validityListSchema.parse(req.query)) });
+  }
   async metadata(req: Request, res: Response) {
     const c = this.context(req, res);
     if (!c) return;
@@ -137,7 +145,8 @@ export class DocumentsController {
     if (!c) return;
     res.json({
       success: true,
-      data: await this.service.download(c.companyId, c.actorUserId, req.params.id, 'DOWNLOAD'),
+      data: await this.service.download(c.companyId, c.actorUserId, req.params.id, 'DOWNLOAD',
+        uuidSchema.optional().parse(req.params.versionId)),
     });
   }
   async preview(req: Request, res: Response) {

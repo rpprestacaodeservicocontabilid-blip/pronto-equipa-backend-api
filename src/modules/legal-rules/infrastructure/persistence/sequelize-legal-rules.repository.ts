@@ -167,6 +167,7 @@ export class SequelizeLegalRulesRepository {
     validateLegalRuleSet(this.inputFrom(row));
     return this.change(row, {
       status: 'IN_REVIEW',
+      integrityHash: hashLegalRules(this.engineRules(row)),
       submittedBy: actorId,
       submittedAt: new Date(),
     });
@@ -206,6 +207,7 @@ export class SequelizeLegalRulesRepository {
         if (!row) throw new NotFoundError('Legal rule set');
         if (row.status !== 'APPROVED')
           throw new ConflictError('Only approved legal rule sets can be published.');
+        validateLegalRuleSet(this.inputFrom(row));
         this.checkVersion(row, expectedUpdatedAt);
         const overlap = await LegalRuleSetModel.findOne({
           where: {
@@ -224,6 +226,8 @@ export class SequelizeLegalRulesRepository {
             `Effective dates overlap published rule set ${overlap.ruleSetId} ${overlap.version}.`,
           );
         const integrityHash = hashLegalRules(this.engineRules(row));
+        if (row.integrityHash && row.integrityHash !== integrityHash)
+          throw new ConflictError('A versão aprovada já não corresponde à memória da revisão.');
         await row.update(
           {
             status: 'PUBLISHED',
@@ -265,7 +269,7 @@ export class SequelizeLegalRulesRepository {
     return { ...row.toJSON(), ...values };
   }
 
-  async resolve(companyId: number, startDate: string, endDate: string) {
+  async resolve(companyId: number, startDate: string, endDate: string, transaction?: Transaction) {
     if (
       !Number.isSafeInteger(companyId) ||
       companyId <= 0 ||
@@ -285,6 +289,7 @@ export class SequelizeLegalRulesRepository {
         ],
       },
       order: [['effectiveFrom', 'ASC']],
+      transaction,
     });
     const relevant = overlapping.filter(
       (row) => row.effectiveTo === null || row.effectiveTo >= startDate,

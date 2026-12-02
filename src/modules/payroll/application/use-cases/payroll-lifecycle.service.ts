@@ -13,6 +13,8 @@ import { createHash, randomUUID } from 'crypto';
 import { ConflictError, NotFoundError, ValidationError } from '../../../../shared/errors/app.error';
 
 import { PayrollPeriod, PayrollRun, RunType } from '../../domain/payroll';
+import type { TransactionalAuditPort } from '../../../audit/application/ports/audit-engine.ports';
+import type { AuditEventInput } from '../../../audit/domain/audit-contracts';
 
 export interface CreateRunInput {
   periodId: string;
@@ -25,7 +27,11 @@ export interface CreateRunInput {
 }
 
 export class PayrollLifecycleService {
-  constructor(protected readonly persistence: PayrollPersistencePort) {}
+  constructor(
+    protected readonly persistence: PayrollPersistencePort,
+    private readonly lockAbsencesBeforeClosing?: (companyId: number, context: RecordStoreContext) => Promise<void>,
+    private readonly audit?: TransactionalAuditPort,
+  ) {}
   protected transaction<T>(
     companyId: number,
     operation: (context: RecordStoreContext) => Promise<T>,
@@ -39,10 +45,12 @@ export class PayrollLifecycleService {
     actorUserId: number,
     transaction: RecordStoreContext,
     payload: Record<string, unknown> = {},
+    changes?: AuditEventInput['changes'],
   ) {
+    const eventId = randomUUID();
     await this.persistence.outbox.create(
       {
-        id: randomUUID(),
+        id: eventId,
         companyId,
         aggregateId,
         eventType,
@@ -51,6 +59,58 @@ export class PayrollLifecycleService {
       },
       { transaction },
     );
+    if (this.audit) await this.audit.append({
+      eventId, eventType, action: eventType, category: 'PAYROLL', severity: 'HIGH', sensitivity: 'SENSITIVE',
+      scope: 'TENANT', tenantId: String(companyId),
+      actor: actorUserId > 0 ? { actorType: 'USER', actorId: String(actorUserId) } : { actorType: 'SYSTEM', actorId: 'payroll' },
+      resource: { resourceType: 'payroll', resourceId: aggregateId }, sourceId: 'payroll',
+      occurredAt: new Date().toISOString(), outcome: eventType.endsWith('-failed') ? 'FAILURE' : 'SUCCESS',
+      metadata: Object.fromEntries(Object.entries(payload).filter(([name]) =>
+        ['year', 'employees', 'percentage', 'lines', 'runVersion', 'closingId', 'annulmentId', 'totals'].includes(name))),
+      changes,
+    }, transaction);
+  }
+  listYears(companyId: number) {
+    return this.transaction(companyId, transaction => this.persistence.years.findAll({
+      where: { companyId }, order: [['year', 'DESC']], transaction,
+    }));
+  }
+
+  createYear(companyId: number, actor: number, year: number) {
+    if (!Number.isInteger(year) || year < 2000 || year > 2100)
+      throw new ValidationError('Indique um ano entre 2000 e 2100.');
+    return this.transaction(companyId, async transaction => {
+      await this.persistence.lockCompany(companyId, transaction);
+      const existing = await this.persistence.years.findOne({ where: { companyId, year }, transaction });
+      if (existing) return existing;
+      const created = await this.ensureYear(companyId, year, transaction);
+      await this.event(companyId, created.id, 'payroll.year.created', actor, transaction, { year });
+      return created;
+    });
+  }
+
+  private async ensureYear(companyId: number, year: number, transaction: RecordStoreContext) {
+    return await this.persistence.years.findOne({ where: { companyId, year }, transaction }) ??
+      this.persistence.years.create({ id: randomUUID(), companyId, year, createdAt: new Date() }, { transaction });
+  }
+
+  protected async createRunForPeriod(companyId: number, actor: number, period: PayrollPeriodRecord,
+    input: Pick<PayrollRunRecord, 'runType' | 'executionScope' | 'employeeIds' | 'originalRunId' |
+      'reason' | 'idempotencyKey' | 'requestHash' | 'monthlyPreparation'>,
+    transaction: RecordStoreContext) {
+    const year = Number(period.startDate.slice(0, 4));
+    const month = Number(period.startDate.slice(5, 7));
+    await this.ensureYear(companyId, year, transaction);
+    const last = await this.persistence.runs.findOne({
+      where: { companyId, year, month }, order: [['sequence', 'DESC']], transaction,
+    });
+    const run = await this.persistence.runs.create({
+      ...input, id: randomUUID(), companyId, periodId: period.id, year, month,
+      sequence: (last?.sequence ?? 0) + 1, status: 'DRAFT', version: 1, preparationVersion: 1,
+      approvalResetVersion: 0, createdBy: actor,
+    }, { transaction });
+    await this.event(companyId, run.id, 'payroll.run.created', actor, transaction);
+    return run;
   }
   updatePeriod(
     companyId: number,
@@ -165,6 +225,7 @@ export class PayrollLifecycleService {
     action: 'open' | 'close',
   ) {
     return this.transaction(companyId, async (transaction) => {
+      if (action === 'close') await this.lockAbsencesBeforeClosing?.(companyId, transaction);
       const period = await this.persistence.periods.findOne({
         where: { companyId, id },
         transaction,
@@ -181,7 +242,7 @@ export class PayrollLifecycleService {
         });
         if (
           !runs.some((run) => run.status === 'CLOSED') ||
-          runs.some((run) => !['CLOSED', 'CANCELLED'].includes(run.status))
+          runs.some((run) => !['CLOSED', 'CANCELLED', 'ANNULLED'].includes(run.status))
         )
           throw new ConflictError('Close all payroll executions before closing the period.');
       }
@@ -212,6 +273,7 @@ export class PayrollLifecycleService {
     };
     const requestHash = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
     return this.transaction(companyId, async (transaction) => {
+      await this.persistence.lockCompany(companyId, transaction);
       const existing = await this.persistence.runs.findOne({
         where: { companyId, idempotencyKey: input.idempotencyKey },
         transaction,
@@ -228,6 +290,8 @@ export class PayrollLifecycleService {
       });
       if (!period) throw new NotFoundError('Payroll period');
       if (period.status !== 'OPEN') throw new ConflictError('Payroll period must be open.');
+      const monthly = PayrollPeriod.isFullMonth(period.startDate, period.endDate) &&
+        ['REGULAR', 'SUPPLEMENTARY'].includes(input.runType);
       if (['CORRECTION', 'RETROACTIVE', 'SUPPLEMENTARY'].includes(input.runType)) {
         const original = input.originalRunId
           ? await this.persistence.runs.findOne({
@@ -243,11 +307,14 @@ export class PayrollLifecycleService {
           throw new ValidationError(
             'A closed original execution, its employees and a reason are required.',
           );
+        if (input.runType === 'SUPPLEMENTARY' &&
+            (original.year !== Number(period.startDate.slice(0, 4)) || original.month !== Number(period.startDate.slice(5, 7))))
+          throw new ValidationError('O complemento deve pertencer ao mês do processamento fechado.');
         const existingAdjustments = await this.persistence.runs.findAll({
           where: {
             companyId,
             originalRunId: input.originalRunId,
-            status: { [Op.ne]: 'CANCELLED' },
+            status: { [Op.notIn]: ['CANCELLED', 'ANNULLED'] },
           },
           transaction,
         });
@@ -262,18 +329,23 @@ export class PayrollLifecycleService {
       } else if (input.originalRunId)
         throw new ValidationError('Original execution only applies to regularizations.');
       const employees = await this.persistence.employeeCount({
-        where: { companyId, id: { [Op.in]: input.employeeIds } },
+        where: {
+          companyId, id: { [Op.in]: input.employeeIds },
+          ...(input.runType === 'REGULAR' ? { archivedAt: null } : {}),
+          ...(monthly ? { archivedAt: null, admissionDate: { [Op.lt]: period.endDate },
+            [Op.or]: [{ terminationDate: null }, { terminationDate: { [Op.gte]: period.startDate } }] } : {}),
+        },
         transaction,
       });
       if (employees !== input.employeeIds.length)
-        throw new ValidationError('All selected employees must belong to this company.');
+        throw new ValidationError('All selected employees must belong to this company and be eligible for this execution.');
       if (input.runType === 'REGULAR') {
         const others = await this.persistence.runs.findAll({
           where: {
             companyId,
             periodId: input.periodId,
             runType: 'REGULAR',
-            status: { [Op.ne]: 'CANCELLED' },
+            status: { [Op.notIn]: ['CANCELLED', 'ANNULLED'] },
           },
           transaction,
         });
@@ -282,21 +354,15 @@ export class PayrollLifecycleService {
             'An employee already belongs to a regular execution for this period.',
           );
       }
-      const run = await this.persistence.runs.create(
-        {
-          id: randomUUID(),
-          companyId,
-          ...normalized,
-          idempotencyKey: input.idempotencyKey,
-          requestHash,
-          status: 'DRAFT',
-          version: 1,
-          createdBy: actorUserId,
-        },
-        { transaction },
-      );
-      await this.event(companyId, run.id, 'payroll.run.created', actorUserId, transaction);
-      return run;
+      if (monthly && await this.persistence.runs.count({ where: { companyId,
+        year: Number(period.startDate.slice(0, 4)), month: Number(period.startDate.slice(5, 7)),
+        runType: { [Op.in]: ['REGULAR', 'SUPPLEMENTARY'] },
+        status: { [Op.notIn]: ['CLOSED', 'CANCELLED', 'ANNULLED', 'REJECTED'] } }, transaction }))
+        throw new ConflictError('Já existe um processamento activo. Utilize a preparação desse mês.');
+      return this.createRunForPeriod(companyId, actorUserId, period, {
+        ...normalized, idempotencyKey: input.idempotencyKey, requestHash,
+        monthlyPreparation: monthly && input.runType === 'SUPPLEMENTARY',
+      }, transaction);
     }).catch((error) => {
       if (error instanceof PersistenceConflictError)
         throw new ConflictError('Concurrent execution creation; retry the same key.');

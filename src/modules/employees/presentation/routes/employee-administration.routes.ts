@@ -1,6 +1,8 @@
 import { NextFunction, Request, Response, Router } from 'express';
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
-import { UnauthorizedError } from '../../../../shared/errors/app.error';
+import { NotFoundError, UnauthorizedError } from '../../../../shared/errors/app.error';
+import { businessDate } from '../../../../shared/utils/business-date';
+import { z } from 'zod';
 import { EmployeeAdministrationRepository } from '../../infrastructure/persistence/repositories/employee-administration.repository';
 import type { ProfileSection } from '../schemas/employee-administration.schema';
 import { decision, draftPayload, editDraft, profileSchemas, registrationId, registrationQuery, writeProfile } from '../schemas/employee-administration.schema';
@@ -24,6 +26,21 @@ export function createEmployeeAdministrationRoutes(
   repository: EmployeeAdministrationRepository, guard: Gate, audit: AuditRecorderPort,
 ) {
   const router = Router();
+  router.get('/:id/pending', guard('employees.read'), async (req, res) => {
+    const { companyId } = context(req);
+    const periodStart = z.iso.date().refine(value => value.endsWith('-01')).optional().parse(req.query.periodStart)
+      ?? `${businessDate().slice(0, 7)}-01`;
+    res.json({ data: await repository.pending(companyId, employeeIdSchema.parse(req.params.id), periodStart) });
+  });
+  for (const [action, archived] of [['archive', true], ['unarchive', false]] as const) {
+    router.post(`/:id/${action}`, guard('employees.status.manage'), async (req, res) => {
+      const actor = context(req);
+      const employeeId = employeeIdSchema.parse(req.params.id);
+      const data = await repository.setArchived(actor, employeeId, archived);
+      if (!data) throw new NotFoundError('Employee');
+      res.json({ data });
+    });
+  }
   const draftGrants = [guard('employees.create'), guard('employees.personal.manage')];
   router.use('/registrations', guard('employees.read'), guard('employees.personal.read'));
   router.get('/registrations', async (req, res) => {

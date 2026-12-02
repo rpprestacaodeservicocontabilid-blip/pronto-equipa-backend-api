@@ -2,7 +2,6 @@ import { BadRequestError, NotFoundError } from '../../../../shared/errors/app.er
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
 import { CompanyMember } from '../../domain/entities/company-member';
 import { CompanyMemberRepository } from '../../domain/repositories/company-member.repository';
-import { CompanyAccessDirectoryPort } from '../ports/company-access-directory.port';
 
 export interface UpdateMemberInput {
   companyId: number;
@@ -18,14 +17,12 @@ export interface UpdateMemberInput {
  * Altera o papel ou o estado de um membro da empresa.
  *
  * A remoção é lógica (`REMOVED`) e mantém o registo para auditoria.
- * A regra do último admin activo é validada aqui — uma empresa não
- * pode ficar sem nenhum admin activo.
+ * O repositório protege o último administrador durante a gravação.
  */
 export class UpdateMemberUseCase {
   constructor(
     private readonly memberRepository: CompanyMemberRepository,
     private readonly audit: AuditRecorderPort,
-    private readonly directory: CompanyAccessDirectoryPort,
   ) {}
 
   async execute(input: UpdateMemberInput) {
@@ -37,14 +34,7 @@ export class UpdateMemberUseCase {
 
     const before = member.toPrimitives();
 
-    const deactivates = input.status === 'REMOVED' || input.status === 'SUSPENDED';
-
-    if (deactivates) {
-      await this.guardLastAdmin(input.companyId, member.roleId);
-    }
-
     if (input.roleId !== undefined && input.roleId !== member.roleId) {
-      await this.guardLastAdmin(input.companyId, member.roleId);
       member.changeRole(input.roleId);
     }
 
@@ -86,18 +76,4 @@ export class UpdateMemberUseCase {
     }
   }
 
-  /** Impede afastar/suspender o último admin activo da empresa. */
-  private async guardLastAdmin(companyId: number, currentRoleId: number): Promise<void> {
-    const adminRoleIds = await this.directory.administrativeRoleIds(companyId);
-
-    if (!adminRoleIds.includes(currentRoleId)) {
-      return;
-    }
-
-    const activeAdmins = await this.memberRepository.countActiveWithRole(companyId, adminRoleIds);
-
-    if (activeAdmins <= 1) {
-      throw new BadRequestError('Company must keep at least one active admin.');
-    }
-  }
 }

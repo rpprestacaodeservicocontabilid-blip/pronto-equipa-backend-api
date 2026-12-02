@@ -21,6 +21,7 @@ export class ListMyCompaniesUseCase {
           name: primitives.name,
           slug: primitives.slug,
           status: primitives.status,
+          isDemo: primitives.isDemo,
           timezone: primitives.timezone,
           locale: primitives.locale,
         };

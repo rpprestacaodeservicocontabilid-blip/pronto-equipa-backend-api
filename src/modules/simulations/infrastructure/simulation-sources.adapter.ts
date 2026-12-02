@@ -25,7 +25,7 @@ export class SequelizeSimulationSources implements SimulationSourcesPort {
   ): Promise<string[]> {
     return sequelize.transaction(async (transaction) => {
       await this.tenant(companyId, transaction);
-      const where: any = { companyId, status: 'ACTIVE' };
+      const where: any = { companyId, status: 'ACTIVE', archivedAt: null };
       if (options.employeeIds?.length) where.id = { [Op.in]: options.employeeIds };
       if (options.departmentId) where.departmentId = options.departmentId;
       if (options.jobCategory) where.jobCategory = options.jobCategory;

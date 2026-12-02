@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { allowanceAmountPattern, canonicalAllowance, recurringAllowanceCodes } from '../../domain/recurring-allowance';
 
 const dateOnly = z
   .string()
@@ -224,6 +225,16 @@ export const simulationSchema = z.object({
 export const reportTypeSchema = z.enum(['components', 'structures', 'revisions']);
 export const employeeDateQuerySchema = z.object({ effectiveDate: dateOnly.optional() });
 export const salaryIdSchema = id;
+const recurringAmount = z.string().regex(allowanceAmountPattern);
+export const recurringAllowancesSchema = z.object({
+  items: z.array(z.object({
+    code: z.preprocess(value => typeof value === 'string' ? canonicalAllowance(value) : value, z.enum(recurringAllowanceCodes)),
+    amount: recurringAmount, active: z.boolean().default(true),
+  }).strict()).min(1).max(recurringAllowanceCodes.length),
+}).strict();
+export const updateRecurringAllowanceSchema = z.object({
+  amount: recurringAmount, active: z.boolean(), expectedVersion: z.number().int().positive(),
+}).strict();
 export const exportSchema = z.object({
   report: z.enum(['components', 'structures', 'revisions']),
   format: z.enum(['CSV']),

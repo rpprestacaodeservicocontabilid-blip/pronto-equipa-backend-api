@@ -29,6 +29,7 @@ export interface LeaveMovementRecord {
   entitlementId: string | null;
   movementType: LeaveMovementType;
   days: number;
+  balanceYear: number | null;
   referenceId: string | null;
   reason: string | null;
   actorUserId: number | null;
@@ -49,7 +50,11 @@ export interface LeaveEntitlementRecord {
 export interface LeaveBalanceSummary extends LeaveBalanceProps {
   accountId: string;
   employeeId: string;
+  year: number;
+  approvedDays: number;
 }
+
+export type AnnualBalanceListQuery = LeaveAccountListQuery & { year?: number };
 
 export interface LeavePeriodRecord {
   requestId: string;
@@ -107,8 +112,8 @@ export interface LeaveRepository {
     query: { page: number; limit: number; movementType?: LeaveMovementType },
   ): Promise<PaginatedLeave<LeaveMovementRecord>>;
 
-  /** Saldo derivado dos movimentos (fonte de verdade). */
-  getBalance(companyId: number, accountId: string): Promise<LeaveBalanceSummary | null>;
+  /** Direitos e ajustes do ano, descontados os pedidos aprovados. */
+  getBalance(companyId: number, accountId: string, year?: number): Promise<LeaveBalanceSummary | null>;
 
   listEntitlements(companyId: number, accountId: string): Promise<LeaveEntitlementRecord[]>;
 
@@ -124,7 +129,7 @@ export interface LeaveRepository {
   /** Saldo de TODAS as contas da empresa (relatórios). */
   listBalances(
     companyId: number,
-    query: LeaveAccountListQuery,
+    query: AnnualBalanceListQuery,
   ): Promise<PaginatedLeave<LeaveBalanceSummary>>;
 
   /** Σ dias USAGE registados no intervalo (dias gozados). */

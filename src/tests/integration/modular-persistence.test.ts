@@ -23,6 +23,10 @@ import { REPORT_CATALOG } from '../../modules/reports/domain/report-catalog';
 import { PaymentsApplicationService } from '../../modules/payments/application/use-cases/payments-application.service';
 import { SequelizePaymentPersistence } from '../../modules/payments/infrastructure/persistence/repositories/sequelize-payment-persistence';
 import { RecordStoreContext } from '../../shared/application/ports/record-store.port';
+import { classifyValidity, validityWindow } from '../../modules/documents/domain/document-validity';
+import { CompanyModel } from '../../modules/tenancy/infrastructure/persistence/models/company.model';
+import { EmployeeModel } from '../../modules/employees/infrastructure/persistence/models/employee.model';
+import { EmployeeProfileSectionModel } from '../../modules/employees/infrastructure/persistence/models/employee-administration.model';
 
 const audit = { record: jest.fn(async () => {}) };
 const exportRenderer = { pdf: () => Buffer.from('pdf'), xlsx: () => Buffer.from('xlsx') };
@@ -109,6 +113,68 @@ describe('Module application services through independent persistence ports', ()
     await service.createHold(1, 12, original.documentId!, { reason: 'Legal preservation' });
     await expect(service.decideDeletion(1, 11, request.id, true)).rejects.toMatchObject({ statusCode: 409 });
     expect((await service.administration(1, 'deletions', 1, 25)).items[0].status).toBe('PENDING');
+  });
+
+  it('applies civil-day validity only to the current version and isolates identification alerts', async () => {
+    const persistence = new SequelizeDocumentPersistence();
+    const bytes = Buffer.from('%PDF-1.7\n');
+    const downloadUrl = jest.fn(async () => 'https://private.example.test/download');
+    const promoteObject = jest.fn(async () => {});
+    const service = new DocumentsApplicationService({
+      ...storage,
+      completeUpload: async () => ({ sizeBytes: bytes.length, etag: null, contentType: 'application/pdf' }),
+      readObject: async () => bytes,
+      promoteObject,
+      downloadUrl,
+    }, { scan: async () => 'CLEAN' }, audit, persistence);
+    await CompanyModel.create({ id: 1, name: 'Company', slug: 'company', status: 'ACTIVE',
+      timezone: 'Africa/Luanda', locale: 'pt-AO', settings: { contractExpirationWindows: [45] } });
+    await service.updatePolicy(1, 10, { requireValidation: false });
+    const window = validityWindow([45]);
+    const input = { name: 'contract.pdf', mimeType: 'application/pdf', sizeBytes: bytes.length, idempotencyKey: 'validity-first' };
+    await expect(service.createUpload(1, 10, { ...input, sizeBytes: 0 })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(service.createUpload(1, 10, { ...input, sizeBytes: 10 * 1024 * 1024 + 1 }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    const original = await service.createUpload(1, 10, { ...input, expiresAt: '2020-01-01' });
+    await service.completeUpload(1, 10, original.sessionId, []);
+    const filter = { page: 1, limit: 25 };
+    expect(await service.list(1, { ...filter, validity: 'EXPIRED' }))
+      .toEqual([expect.objectContaining({ id: original.documentId, validity: 'EXPIRED' })]);
+    await expect(service.createUpload(1, 10, {
+      ...input, idempotencyKey: 'invalid-prior-version', documentId: original.documentId, previousVersionId: randomUUID(),
+    })).rejects.toMatchObject({ statusCode: 409 });
+    const replacement = await service.createUpload(1, 10, {
+      ...input, idempotencyKey: 'validity-second', documentId: original.documentId,
+      previousVersionId: original.versionId, expiresAt: window.through,
+    });
+    await service.completeUpload(1, 10, replacement.sessionId, []);
+    expect(await service.list(1, { ...filter, validity: 'EXPIRED' })).toEqual([]);
+    expect(await service.list(1, { ...filter, validity: 'EXPIRING' }))
+      .toEqual([expect.objectContaining({ id: original.documentId, expiresOn: window.through })]);
+    expect(await service.versions(1, original.documentId)).toEqual([
+      expect.objectContaining({ id: replacement.versionId, previousVersionId: original.versionId, current: true }),
+      expect.objectContaining({ id: original.versionId, expiresAt: '2020-01-01', current: false }),
+    ]);
+    expect(await service.download(1, 10, original.documentId, 'DOWNLOAD', original.versionId))
+      .toMatchObject({ expiresInSeconds: 60 });
+    expect(downloadUrl).toHaveBeenCalledWith(expect.stringMatching(/^1\/documents\//), 60);
+    expect(promoteObject.mock.calls).toHaveLength(2);
+    await expect(service.download(2, 10, original.documentId)).rejects.toMatchObject({ statusCode: 404 });
+
+    const employee = await EmployeeModel.create({
+      id: randomUUID(), companyId: 1, employeeNumber: 'T-1', firstName: 'Ana', lastName: 'Teste',
+      admissionDate: new Date('2025-01-01'),
+    });
+    await EmployeeProfileSectionModel.create({ companyId: 1, employeeId: employee.id,
+      section: 'identification', version: 1, content: {
+        entries: [{ type: 'BI', expiresOn: window.today }, { type: 'OTHER' }, { type: 'PASSPORT', expiresOn: window.before }],
+      } });
+    expect(await service.identificationAlerts(1, filter)).toMatchObject({
+      windowDays: 45, items: [{ employeeId: employee.id, type: 'BI', expiresOn: window.today, validity: 'EXPIRING' }],
+    });
+    expect((await service.identificationAlerts(2, filter)).items).toEqual([]);
+    expect(classifyValidity(null, window).validity).toBe('UNKNOWN');
+    expect(classifyValidity(window.before, window).validity).toBe('OUTSIDE_WINDOW');
   });
 
   it('rolls back writes to multiple collections and rejects an expired transaction context', async () => {
@@ -346,6 +412,7 @@ describe('Module application services through independent persistence ports', ()
       await PayrollRunModel.create({
         id: runId, companyId: 1, periodId, runType: 'REGULAR', executionScope: 'INDIVIDUAL',
         employeeIds: [employeeId], status, version: 1, createdBy: 10, idempotencyKey: runId, requestHash: 'test',
+        year: 2026, month: 9, sequence: status === 'CLOSED' ? 1 : 2,
       });
       await PayrollEmployeeResultModel.create({
         id: randomUUID(), companyId: 1, runId, employeeId, grossAmount: '100.00', deductionsAmount: '10.01',
@@ -368,9 +435,7 @@ describe('Module application services through independent persistence ports', ()
     const inss = await service.execute(1, 10, 'RPT-TAX-003', filters);
     expect(inss.data).toEqual([{ runId: expect.any(String), employeeId, currency: 'AOA', legalRuleSetVersion: '2026.1',
       employeeInss: '2.00', employerInss: '3.00' }]);
-    await expect(service.dashboardFor(1, 10, filters)).resolves.toMatchObject({
-      payrollByCurrency: [{ currency: 'AOA', personnelCost: '103.00', closedResults: 1 }],
-    });
+    await expect(service.dashboardFor(1, 10, filters)).rejects.toMatchObject({ statusCode: 409 });
     const file = await service.exportExecution(1, 10, tax.id, 'CSV');
     expect((await service.downloadExport(1, 10, file.id)).content.toString()).toContain('"8.01"');
     expect(await service.listExecutions(1, 10)).toHaveLength(2);
@@ -416,6 +481,7 @@ describe('Module application services through independent persistence ports', ()
           reason: null,
           idempotencyKey: '',
           createdBy: 10,
+          preparationVersion: 1, year: 2026, month: 9, sequence: 1, monthlyPreparation: false, approvalResetVersion: 0,
         }),
       },
       history: { findAll: async () => [] },

@@ -124,6 +124,9 @@ export const createEmployeesRoutes = (
   router.get('/:id/history', requirePermission('employees.history.read'), validateId, (req, res) =>
     controller.history(req, res),
   );
+  router.get('/:id/salary-history', requirePermission('employees.history.read'),
+    requirePermission('salary-structure:assignments:read'), validateId,
+    (req, res) => controller.history(req, res, true));
   router.patch(
     '/:id/status',
     requirePermission('employees.status.manage'),
@@ -136,6 +139,8 @@ export const createEmployeesRoutes = (
     requirePermission('employees.transfer'),
     validateId,
     validateBody(transferEmployeeSchema),
+    (req, res, next) => req.body.baseSalary == null ? next()
+      : requirePermission('salary-structure:assignments:manage')(req, res, next),
     (req, res) => controller.transfer(req, res),
   );
   router.post(

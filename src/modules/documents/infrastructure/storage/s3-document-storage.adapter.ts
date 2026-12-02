@@ -8,16 +8,17 @@ const enc = (value: string) =>
     /[!'()*]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
+const compareEncoded = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const canonicalQuery = (params: URLSearchParams) =>
   [...params.entries()]
     .map(([k, v]) => [enc(k), enc(v)] as [string, string])
-    .sort(([a, va], [b, vb]) => a.localeCompare(b) || va.localeCompare(vb))
+    .sort(([a, va], [b, vb]) => compareEncoded(a, b) || compareEncoded(va, vb))
     .map(([k, v]) => `${k}=${v}`)
     .join('&');
 export class S3DocumentStorage implements DocumentUploadPort {
   private config() {
     const endpoint = process.env.DOCUMENTS_S3_ENDPOINT,
-      bucket = process.env.DOCUMENTS_S3_BUCKET,
+      bucket = process.env.DOCUMENTS_S3_BUCKET || 'rh-documentos',
       accessKey = process.env.DOCUMENTS_S3_ACCESS_KEY,
       secretKey = process.env.DOCUMENTS_S3_SECRET_KEY;
     if (!endpoint || !bucket || !accessKey || !secretKey)
@@ -53,15 +54,19 @@ export class S3DocumentStorage implements DocumentUploadPort {
     sizeBytes: number;
     mimeType: string;
     partSizeBytes: number;
+    immutable?: boolean;
   }) {
     const multipart = input.sizeBytes >= 8 * 1024 * 1024;
-    const storageKey = `tenants/${input.companyId}/quarantine/${input.uploadId}/original`;
+    const storageKey = input.immutable
+      ? `${input.companyId}/quarantine/${input.uploadId}/original`
+      : `tenants/${input.companyId}/quarantine/${input.uploadId}/original`;
+    const headers: Record<string, string> = input.immutable ? { 'if-none-match': '*' } : {};
     if (!multipart)
       return {
         storageKey,
         mode: 'SINGLE' as const,
         expiresAt: new Date(Date.now() + 900000).toISOString(),
-        parts: [{ partNumber: 1, url: this.presign('PUT', storageKey, 900), headers: {} }],
+        parts: [{ partNumber: 1, url: this.presign('PUT', storageKey, 900, {}, headers), headers }],
       };
     const started = await this.request(
       'POST',
@@ -136,7 +141,20 @@ export class S3DocumentStorage implements DocumentUploadPort {
     const response = await this.request('GET', storageKey);
     return Buffer.from(await response.arrayBuffer());
   }
-  async promoteObject(sourceKey: string, destinationKey: string) {
+  async promoteObject(sourceKey: string, destinationKey: string, verified?: { bytes: Buffer; mimeType: string }) {
+    if (verified) {
+      try {
+        await this.request('PUT', destinationKey, verified.bytes, {
+          'content-type': verified.mimeType,
+          'if-none-match': '*',
+        });
+      } catch (error) {
+        if ((error as { storageStatus?: number }).storageStatus !== 412) throw error;
+        const existing = await this.readObject(destinationKey);
+        if (!existing.equals(verified.bytes)) throw error;
+      }
+      return;
+    }
     const source = `/${this.config().bucket}/${sourceKey.split('/').map(enc).join('/')}`;
     await this.request('PUT', destinationKey, undefined, { 'x-amz-copy-source': source });
   }
@@ -148,6 +166,7 @@ export class S3DocumentStorage implements DocumentUploadPort {
     key: string,
     expires: number,
     extra: Record<string, string> = {},
+    headers: Record<string, string> = {},
   ) {
     const c = this.config(),
       url = this.url(key, extra),
@@ -160,13 +179,16 @@ export class S3DocumentStorage implements DocumentUploadPort {
     params.set('X-Amz-Credential', `${c.accessKey}/${scope}`);
     params.set('X-Amz-Date', amz);
     params.set('X-Amz-Expires', String(expires));
-    params.set('X-Amz-SignedHeaders', 'host');
+    const signed: Record<string, string> = { ...headers, host: url.host };
+    const names = Object.keys(signed).sort();
+    const signedNames = names.join(';');
+    params.set('X-Amz-SignedHeaders', signedNames);
     const canonical = [
       method,
       url.pathname,
       canonicalQuery(params),
-      `host:${url.host}\n`,
-      'host',
+      names.map(name => `${name}:${signed[name]}\n`).join(''),
+      signedNames,
       'UNSIGNED-PAYLOAD',
     ].join('\n');
     const stringToSign = `AWS4-HMAC-SHA256\n${amz}\n${scope}\n${sha(canonical)}`;
@@ -235,7 +257,7 @@ export class S3DocumentStorage implements DocumentUploadPort {
     if (!response.ok && !(method === 'DELETE' && response.status === 404))
       throw Object.assign(
         new Error(`Document object storage request failed (${response.status}).`),
-        { statusCode: 502 },
+        { statusCode: 502, storageStatus: response.status },
       );
     return response;
   }

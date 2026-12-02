@@ -4,8 +4,10 @@ import { LeavePeriod, eachDate } from '../value-objects/leave-period.vo';
 export type CalendarDayType = 'WORKING_DAY' | 'NON_WORKING_DAY';
 
 export interface WorkCalendar {
-  /** Dias da semana considerados úteis (0 = domingo … 6 = sábado). */
+  /** Segunda = 1, domingo = 7. O valor 0 é aceite nos calendários antigos. */
   workingWeekdays: number[];
+  /** Alterações da semana laboral em datas nas quais muda o calendário em vigor. */
+  scheduledWeekdayOverrides?: Record<string, boolean>;
   /** Excepções pontuais: feriados/dias de descanso/dias úteis especiais. */
   exceptions: Record<string, CalendarDayType>;
 }
@@ -29,24 +31,29 @@ export class LeaveDaysCalculator {
   constructor(private readonly calendar: WorkCalendar = DEFAULT_WORK_CALENDAR) {}
 
   countWorkingDays(startDate: string, endDate: string): number {
+    const count = this.count(startDate, endDate, true);
+    if (count === 0) throw new ValidationError('The selected period contains no working days.');
+    return count;
+  }
+
+  suggestWorkingDays(startDate: string, endDate: string): number {
+    return this.count(startDate, endDate, false);
+  }
+
+  private count(startDate: string, endDate: string, includeExtraWorkingDays: boolean): number {
     LeavePeriod.create(startDate, endDate);
 
-    const workingWeekdays = new Set(this.calendar.workingWeekdays);
+    const workingWeekdays = new Set(this.calendar.workingWeekdays.map(day => day || 7));
     let count = 0;
 
     for (const date of eachDate(startDate, endDate)) {
       const exception = this.calendar.exceptions[date];
-      if (exception !== undefined) {
-        if (exception === 'WORKING_DAY') count += 1;
-        continue;
-      }
-      const weekday = new Date(`${date}T00:00:00.000Z`).getUTCDay();
-      if (workingWeekdays.has(weekday)) count += 1;
+      const weekday = new Date(`${date}T00:00:00.000Z`).getUTCDay() || 7;
+      const scheduled = this.calendar.scheduledWeekdayOverrides?.[date] ?? workingWeekdays.has(weekday);
+      if (exception !== 'NON_WORKING_DAY' && (scheduled || (exception === 'WORKING_DAY' && includeExtraWorkingDays)))
+        count += 1;
     }
 
-    if (count === 0) {
-      throw new ValidationError('The selected period contains no working days.');
-    }
     return count;
   }
 }

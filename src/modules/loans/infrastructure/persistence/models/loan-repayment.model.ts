@@ -13,6 +13,11 @@ interface LoanRepaymentAttributes {
   status: 'CONFIRMED' | 'REVERSED';
   createdBy: number | null;
   createdAt: Date;
+  payrollMonth?: string | null;
+  payrollRunId?: string | null;
+  installmentId?: string | null;
+  reason?: string | null;
+  reversalReason?: string | null;
 }
 
 export class LoanRepaymentModel
@@ -33,6 +38,11 @@ export class LoanRepaymentModel
   declare status: 'CONFIRMED' | 'REVERSED';
   declare createdBy: number | null;
   declare createdAt: Date;
+  declare payrollMonth: string | null;
+  declare payrollRunId: string | null;
+  declare installmentId: string | null;
+  declare reason: string | null;
+  declare reversalReason: string | null;
 }
 
 LoanRepaymentModel.init(
@@ -48,10 +58,16 @@ LoanRepaymentModel.init(
     status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'CONFIRMED' },
     createdBy: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true },
     createdAt: { type: DataTypes.DATE, allowNull: false },
+    payrollMonth: { type: DataTypes.STRING(7), allowNull: true },
+    payrollRunId: { type: DataTypes.UUID, allowNull: true },
+    installmentId: { type: DataTypes.UUID, allowNull: true },
+    reason: { type: DataTypes.STRING(500), allowNull: true },
+    reversalReason: { type: DataTypes.STRING(500), allowNull: true },
   },
   {
     sequelize,
     tableName: 'loan_repayments',
+    timestamps: false,
     indexes: [
       {
         unique: true,

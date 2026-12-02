@@ -74,8 +74,14 @@ export const listContractsSchema = z.object({
 });
 
 export const expiringContractsSchema = z.object({
-  days: z.coerce.number().int().min(1).max(365).default(30),
+  days: z.coerce.number().int().min(1).max(365).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(100),
 });
+
+export const expirationPolicySchema = z.object({
+  windows: z.array(z.number().int().min(1).max(365)).min(1).max(12),
+}).strict();
 
 export const transitionSchema = z.object({
   expectedVersion: versionSchema,
@@ -91,6 +97,7 @@ export const renewContractSchema = z.object({
   expectedVersion: versionSchema,
   newEndDate: dateOnly,
   reason: z.string().trim().min(1).max(500),
+  contractNumber: z.string().trim().min(1).max(50).optional(),
 });
 
 export const amendContractSchema = z.object({
@@ -131,7 +138,7 @@ export const terminationSchema = z.object({
 });
 
 export const documentSchema = z.object({
-  documentId: z.string().trim().min(1).max(200),
+  documentId: z.uuid(),
   documentType: z.string().trim().min(1).max(80),
 });
 

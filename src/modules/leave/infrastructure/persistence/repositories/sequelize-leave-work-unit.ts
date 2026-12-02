@@ -1,8 +1,11 @@
-import { Op, QueryTypes, Transaction, UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../../../../../infra/database';
+import { Op, Transaction, UniqueConstraintError } from 'sequelize';
+import { withLeaveTenant as withTenant } from '../leave-tenant-transaction';
 import { ConflictError, ValidationError } from '../../../../../shared/errors/app.error';
 import { DomainEvent } from '../../../../../shared/domain/domain-event';
+import { businessDate } from '../../../../../shared/utils/business-date';
 import { EmployeeModel } from '../../../../employees/infrastructure/persistence/models/employee.model';
+import { AttendanceEntityModel } from '../../../../attendance/infrastructure/persistence/models/attendance-entity.model';
+import { CompanyModel } from '../../../../tenancy/infrastructure/persistence/models/company.model';
 import {
   LeaveAccount,
   LeaveAccountProps,
@@ -16,7 +19,6 @@ import { LeaveBalanceMovement } from '../../../domain/entities/leave-balance-mov
 import { LeaveEntitlement } from '../../../domain/entities/leave-entitlement.entity';
 import { LeaveInterruption } from '../../../domain/entities/leave-interruption.entity';
 import {
-  InsufficientBalanceError,
   LeaveAccountExistsError,
   LeaveAlreadyReconciledError,
   LeaveNotFoundError,
@@ -25,7 +27,6 @@ import {
 } from '../../../domain/errors/leave.error';
 import { LeaveEvent } from '../../../domain/events/leave.event';
 import { LeaveWorkUnit } from '../../../domain/repositories/leave-work-unit';
-import { LeaveBalance } from '../../../domain/value-objects/leave-balance.vo';
 import { LeaveMovementType } from '../../../domain/value-objects/leave-balance.vo';
 import {
   BLOCKING_LEAVE_STATUSES,
@@ -39,34 +40,13 @@ import { LeaveInterruptionModel } from '../models/leave-interruption.model';
 import { LeaveOutboxModel } from '../models/leave-outbox.model';
 import { LeaveRequestModel } from '../models/leave-request.model';
 import { LeaveRequestPeriodModel } from '../models/leave-request-period.model';
+import { findLeaveConflict } from './leave-conflict-query';
 
 // ============================================================
 // Helpers de persistência
 // ============================================================
 
 const dateOnly = (value: unknown): string => String(value).slice(0, 10);
-
-/**
- * Executa a operação numa transacção com o contexto de tenant.
- *
- * Em PostgreSQL define `app.current_tenant` para as policies RLS
- * (defesa em profundidade — o filtro por `companyId` da aplicação
- * continua a ser obrigatório). Em SQLite/MySQL é só transacção.
- */
-const withTenant = async <T>(
-  companyId: number,
-  operation: (transaction: Transaction) => Promise<T>,
-): Promise<T> =>
-  sequelize.transaction(async (transaction) => {
-    if (sequelize.getDialect() === 'postgres') {
-      await sequelize.query("SELECT set_config('app.current_tenant', :companyId, true)", {
-        replacements: { companyId: String(companyId) },
-        type: QueryTypes.SELECT,
-        transaction,
-      });
-    }
-    return operation(transaction);
-  });
 
 const mapRequestRow = (row: LeaveRequestModel): LeaveRequestProps => ({
   id: row.id,
@@ -96,7 +76,7 @@ const mapRequestRow = (row: LeaveRequestModel): LeaveRequestProps => ({
  *   - cada operação é uma transacção única com tenant aplicado;
  *   - o pedido e a conta são bloqueados (`FOR UPDATE`) nas
  *     operações que tocam ao saldo (RN-018 / CA-008/009);
- *   - sobreposições e saldo são REVALIDADOS dentro da transacção;
+ *   - sobreposições são verificadas dentro da transacção;
  *   - os eventos de domínio vão para `leave_outbox` na mesma
  *     transacção (outbox transaccional);
  *   - `version` é verificada em todas as escritas (optimistic lock).
@@ -196,6 +176,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
         accountId: input.accountId,
         entitlementId: entitlement.props.id,
         movementType: 'ACCRUAL',
+        balanceYear: Number(input.accrualPeriodStart.slice(0, 4)),
         days: input.days,
         actorUserId: input.actorUserId,
       });
@@ -224,16 +205,20 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
     accountId: string;
     days: number;
     reason: string;
+    year?: number;
     referenceId?: string | null;
     actorUserId: number;
   }): Promise<{ movementId: number }> {
     return withTenant(input.companyId, async (transaction) => {
       await this.lockAccount(input.companyId, input.accountId, transaction);
 
+      const year = input.year ?? Number(businessDate().slice(0, 4));
+      if (!Number.isInteger(year) || year < 1900 || year > 9998) throw new ValidationError('Invalid balance year.');
       const movementId = await this.insertMovement(transaction, {
         companyId: input.companyId,
         accountId: input.accountId,
         movementType: 'ADJUSTMENT',
+        balanceYear: year,
         days: input.days,
         reason: input.reason,
         referenceId: input.referenceId,
@@ -250,6 +235,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
             days: input.days,
             reason: input.reason,
             movementId,
+            year,
           },
         }),
       ]);
@@ -283,7 +269,12 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
       // RN-008: direitos consolidados nunca são alterados — a
       // diferença torna-se um movimento ADJUSTMENT auditável.
       if (existing) {
-        const delta = input.days - existing.days;
+        const previousAdjustments = await LeaveBalanceMovementModel.sum('days', {
+          where: { companyId: input.companyId, accountId: input.accountId, entitlementId: existing.id, movementType: 'ADJUSTMENT' },
+          transaction,
+        });
+        const previousDays = existing.days + Number(previousAdjustments || 0);
+        const delta = input.days - previousDays;
         if (delta === 0) return { entitlementId: existing.id, adjustmentDays: 0 };
 
         const movementId = await this.insertMovement(transaction, {
@@ -291,6 +282,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
           accountId: input.accountId,
           entitlementId: existing.id,
           movementType: 'ADJUSTMENT',
+          balanceYear: Number(input.accrualPeriodStart.slice(0, 4)),
           days: delta,
           reason: `Entitlement recalculation for ${input.accrualPeriodStart}..${input.accrualPeriodEnd}`,
           actorUserId: input.actorUserId,
@@ -304,7 +296,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
             payload: {
               accountId: input.accountId,
               entitlementId: existing.id,
-              previousDays: existing.days,
+              previousDays,
               newDays: input.days,
               adjustmentDays: delta,
               movementId,
@@ -340,6 +332,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
         accountId: input.accountId,
         entitlementId: entitlement.props.id,
         movementType: 'ACCRUAL',
+        balanceYear: Number(input.accrualPeriodStart.slice(0, 4)),
         days: input.days,
         actorUserId: input.actorUserId,
       });
@@ -358,10 +351,12 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
     accountId: string;
     leaveType?: string;
     reason?: string | null;
+    submit?: boolean;
     segments: Array<{ startDate: string; endDate: string; calculatedDays: number }>;
     actorUserId: number;
   }): Promise<LeaveRequestProps> {
     return withTenant(input.companyId, async (transaction) => {
+      if (input.submit) await this.lockCompanySchedule(input.companyId, transaction);
       const account = await LeaveAccountModel.findOne({
         where: {
           id: input.accountId,
@@ -382,6 +377,10 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
         segments: input.segments,
       });
 
+      if (input.submit) {
+        await this.assertNoConflict(request.propsSnapshot, transaction);
+        request.submit(new Date());
+      }
       const props = request.propsSnapshot;
       await LeaveRequestModel.create(
         {
@@ -455,18 +454,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
       const request = await this.loadAggregate(input.companyId, input.requestId, transaction);
       request.assertVersion(input.expectedVersion);
 
-      // RN-017 revalidado DENTRO da transacção (fonte autoritativa).
-      for (const period of request.periods) {
-        const conflict = await this.findBlockingConflict(
-          input.companyId,
-          request.employeeId,
-          period.startDate,
-          period.endDate,
-          request.id,
-          transaction,
-        );
-        if (conflict) throw new LeavePeriodOverlapError(conflict);
-      }
+      await this.assertNoConflict(request.propsSnapshot, transaction);
 
       const props = request.submit(new Date());
       await this.saveRequest(transaction, props);
@@ -492,27 +480,12 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
         throw new InvalidLeaveTransitionError(request.status, 'APPROVED');
       }
 
-      // RN-017: sobreposições revalidadas na transacção.
-      for (const period of request.periods) {
-        const conflict = await this.findBlockingConflict(
-          input.companyId,
-          request.employeeId,
-          period.startDate,
-          period.endDate,
-          request.id,
-          transaction,
-        );
-        if (conflict) throw new LeavePeriodOverlapError(conflict);
-      }
+      await this.assertNoConflict(request.propsSnapshot, transaction, true);
 
-      // RN-018 / CA-008: saldo revalidado com a conta BLOQUEADA.
+      // Bloqueia a conta para registar o movimento associado à decisão.
       const account = await this.lockAccount(input.companyId, request.accountId, transaction);
       if (account.status !== 'ACTIVE') {
         throw new ValidationError('Leave account is not active.');
-      }
-      const balance = await this.balanceOf(input.companyId, request.accountId, transaction);
-      if (!balance.canCover(request.requestedDays)) {
-        throw new InsufficientBalanceError(balance.available, request.requestedDays);
       }
 
       const props = request.decide(
@@ -647,27 +620,12 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
       const props = request.reschedule(input.segments, now);
       const delta = props.requestedDays - previousDays;
 
-      // Sobreposição dos NOVOS períodos com outros pedidos (RN-017).
-      for (const period of props.periods) {
-        const conflict = await this.findBlockingConflict(
-          input.companyId,
-          request.employeeId,
-          period.startDate,
-          period.endDate,
-          request.id,
-          transaction,
-        );
-        if (conflict) throw new LeavePeriodOverlapError(conflict);
-      }
+      await this.assertNoConflict(props, transaction, true);
 
       if (delta !== 0) {
         // A reserva original existe nos estados elegíveis ao reagendar.
         await this.lockAccount(input.companyId, request.accountId, transaction);
         if (delta > 0) {
-          const balance = await this.balanceOf(input.companyId, request.accountId, transaction);
-          if (!balance.canCover(delta)) {
-            throw new InsufficientBalanceError(balance.available, delta);
-          }
           await this.insertMovement(transaction, {
             companyId: input.companyId,
             accountId: request.accountId,
@@ -827,6 +785,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
     id: string,
     transaction: Transaction,
   ): Promise<LeaveRequest> {
+    await this.lockCompanySchedule(companyId, transaction);
     const row = await LeaveRequestModel.findOne({
       where: { id, companyId },
       transaction,
@@ -948,61 +907,33 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
     return row;
   }
 
-  private async balanceOf(
-    companyId: number,
-    accountId: string,
-    transaction: Transaction,
-  ): Promise<LeaveBalance> {
-    const rows = await LeaveBalanceMovementModel.findAll({
-      where: { companyId, accountId },
-      transaction,
+  private async lockCompanySchedule(companyId: number, transaction: Transaction) {
+    // A assiduidade bloqueia a mesma linha antes de calcular ou decidir faltas.
+    const company = await CompanyModel.findByPk(companyId, {
+      attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE,
     });
-    return LeaveBalance.fromMovements(
-      rows.map((row) => ({
-        movementType: row.movementType as LeaveMovementType,
-        days: row.days,
-      })),
-    );
+    if (!company) throw new LeaveNotFoundError('Company');
   }
 
-  /**
-   * RN-017: primeiro pedido COMPROMETIDO do trabalhador cujos
-   * períodos reais se sobrepõem ao intervalo candidato.
-   */
-  private async findBlockingConflict(
-    companyId: number,
-    employeeId: string,
-    startDate: string,
-    endDate: string,
-    excludeRequestId: string | undefined,
-    transaction: Transaction,
-  ): Promise<string | null> {
-    const candidates = await LeaveRequestModel.findAll({
-      where: {
-        companyId,
-        employeeId,
-        status: { [Op.in]: [...BLOCKING_LEAVE_STATUSES] },
-        startDate: { [Op.lte]: endDate },
-        endDate: { [Op.gte]: startDate },
-        ...(excludeRequestId ? { id: { [Op.ne]: excludeRequestId } } : {}),
-      },
-      attributes: ['id'],
-      transaction,
-    });
-
-    for (const candidate of candidates) {
-      const period = await LeaveRequestPeriodModel.findOne({
-        where: {
-          companyId,
-          requestId: candidate.id,
-          startDate: { [Op.lte]: endDate },
-          endDate: { [Op.gte]: startDate },
-        },
-        transaction,
+  private async assertNoConflict(request: LeaveRequestProps, transaction: Transaction, checkAbsences = false) {
+    const { companyId, employeeId } = request;
+    for (const { startDate, endDate } of request.periods) {
+      const overlap = await findLeaveConflict({ companyId, employeeId, startDate, endDate,
+        excludeRequestId: request.id, statuses: BLOCKING_LEAVE_STATUSES, transaction });
+      if (overlap) throw new LeavePeriodOverlapError(overlap);
+      if (!checkAbsences) continue;
+      const occurrences = await AttendanceEntityModel.findAll({
+        where: { companyId, employeeId, [Op.or]: [
+          { type: 'OCCURRENCE', workDate: { [Op.between]: [startDate, endDate] },
+            status: { [Op.notIn]: ['SUPERSEDED', 'CANCELLED', 'VOIDED'] } },
+          { type: 'ABSENCE', periodStart: { [Op.lte]: endDate }, periodEnd: { [Op.gte]: startDate },
+            status: { [Op.in]: ['PENDING', 'APPROVED'] } },
+        ] },
+        attributes: ['type', 'data'], transaction,
       });
-      if (period) return candidate.id;
+      if (occurrences.some(row => row.type === 'ABSENCE' || row.data.occurrenceType === 'ABSENCE_UNCLASSIFIED'))
+        throw new ConflictError('Leave overlaps a registered absence.');
     }
-    return null;
   }
 
   /** RN-048: o pedido ainda não tem movimentos de `types`. */
@@ -1031,6 +962,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
       accountId: string;
       entitlementId?: string | null;
       movementType: LeaveMovementType;
+      balanceYear?: number;
       days: number;
       referenceId?: string | null;
       reason?: string | null;
@@ -1044,6 +976,7 @@ export class SequelizeLeaveWorkUnit implements LeaveWorkUnit {
         accountId: input.accountId,
         entitlementId: input.entitlementId ?? null,
         movementType: input.movementType,
+        balanceYear: input.balanceYear ?? null,
         days: movement.props.days,
         referenceId: input.referenceId ?? null,
         reason: input.reason ?? null,

@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { MAX_DOCUMENT_FILE_BYTES } from '../../domain/document.types';
 export const uuidSchema = z.string().uuid();
+const expiryDateSchema = z.union([z.iso.date(), z.iso.datetime()]);
 export const uploadSchema = z.object({
   name: z.string().trim().min(1).max(240),
   mimeType: z.string().trim().min(3).max(160),
@@ -14,6 +16,7 @@ export const uploadSchema = z.object({
     .optional(),
   idempotencyKey: z.string().trim().min(8).max(180),
   documentId: uuidSchema.optional(),
+  expiresAt: expiryDateSchema.nullable().optional(),
 });
 export const batchSchema = z.object({
   idempotencyKey: z.string().trim().min(8).max(180),
@@ -28,15 +31,18 @@ export const completeSchema = z.object({
     .max(10000)
     .default([]),
 });
-export const listSchema = z.object({
+export const validityListSchema = z.object({
+  validity: z.enum(['EXPIRED', 'EXPIRING']).optional(),
+  page: z.coerce.number().int().min(1).max(100000).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+export const listSchema = validityListSchema.extend({
   scope: z.enum(['EMPLOYEE', 'COMPANY']).optional(),
   expiring: z.literal('true').optional(),
   status: z.string().optional(),
   employeeId: uuidSchema.optional(),
   categoryCode: z.string().optional(),
   search: z.string().max(120).optional(),
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(25),
 });
 export const metadataSchema = z
   .object({
@@ -46,7 +52,7 @@ export const metadataSchema = z
       .enum(['PUBLIC_INTERNAL', 'RESTRICTED', 'CONFIDENTIAL', 'HIGHLY_CONFIDENTIAL'])
       .optional(),
     tags: z.array(z.string().max(40)).max(30).optional(),
-    expiresAt: z.string().datetime().nullable().optional(),
+    expiresAt: expiryDateSchema.nullable().optional(),
     retentionUntil: z.string().datetime().nullable().optional(),
     description: z.string().max(2000).nullable().optional(),
   })
@@ -90,7 +96,7 @@ export const policySchema = z
     defaultConfidentiality: z
       .enum(['PUBLIC_INTERNAL', 'RESTRICTED', 'CONFIDENTIAL', 'HIGHLY_CONFIDENTIAL'])
       .optional(),
-    maxFileBytes: z.number().int().positive().optional(),
+    maxFileBytes: z.number().int().positive().max(MAX_DOCUMENT_FILE_BYTES).optional(),
     defaultRetentionDays: z.number().int().min(0).max(36500).optional(),
   })
   .strict();

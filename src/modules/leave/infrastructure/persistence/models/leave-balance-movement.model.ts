@@ -8,6 +8,7 @@ export interface LeaveBalanceMovementAttributes {
   entitlementId: string | null;
   movementType: 'ACCRUAL' | 'ADJUSTMENT' | 'RESERVATION' | 'RELEASE' | 'USAGE';
   days: number;
+  balanceYear: number | null;
   referenceId: string | null;
   reason: string | null;
   actorUserId: number | null;
@@ -27,7 +28,7 @@ export class LeaveBalanceMovementModel
     LeaveBalanceMovementAttributes,
     Optional<
       LeaveBalanceMovementAttributes,
-      'id' | 'entitlementId' | 'referenceId' | 'reason' | 'actorUserId' | 'createdAt'
+      'id' | 'entitlementId' | 'balanceYear' | 'referenceId' | 'reason' | 'actorUserId' | 'createdAt'
     >
   >
   implements LeaveBalanceMovementAttributes
@@ -38,6 +39,7 @@ export class LeaveBalanceMovementModel
   declare entitlementId: string | null;
   declare movementType: LeaveBalanceMovementAttributes['movementType'];
   declare days: number;
+  declare balanceYear: number | null;
   declare referenceId: string | null;
   declare reason: string | null;
   declare actorUserId: number | null;
@@ -56,6 +58,7 @@ LeaveBalanceMovementModel.init(
     entitlementId: { type: DataTypes.UUID, allowNull: true },
     movementType: { type: DataTypes.STRING(20), allowNull: false },
     days: { type: DataTypes.INTEGER, allowNull: false },
+    balanceYear: { type: DataTypes.INTEGER, allowNull: true },
     referenceId: { type: DataTypes.UUID, allowNull: true },
     reason: { type: DataTypes.STRING(500), allowNull: true },
     actorUserId: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true },

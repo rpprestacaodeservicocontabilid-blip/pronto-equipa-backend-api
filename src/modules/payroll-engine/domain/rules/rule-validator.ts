@@ -1,9 +1,11 @@
 import { PayrollEngineError } from '../errors/payroll-engine.error';
+import { isChristmas } from '../../../salary-structure/domain/recurring-allowance';
 import { PayrollEngineInput } from '../contracts/payroll-engine.contract';
 import { Money } from '../value-objects/money.vo';
 import { hashCalculationInput, sha256 } from '../services/hash.service';
 import { DecimalRate, Percentage } from '../value-objects/decimal-rate.vo';
 import { RoundingPolicy } from '../value-objects/rounding-policy.vo';
+import { AO_2026_ENGINE, assertMonthlyRubric, monthlyCode, monthlyLineIds, payrollRegimes } from './ao-2026';
 
 const date = (value: string) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -48,6 +50,36 @@ export function validateInput(input: PayrollEngineInput): void {
       'A published, versioned Angolan legal rule set is required.',
       'INVALID_RULE_SET',
     );
+  if (rules.payrollProfile === AO_2026_ENGINE) {
+    const { startDate, endDate } = input.period;
+    if (input.engineVersion !== AO_2026_ENGINE || !startDate.startsWith('2026-') ||
+        startDate.slice(0, 7) !== endDate.slice(0, 7) || !startDate.endsWith('-01') ||
+        new Date(Date.parse(`${endDate}T00:00:00Z`) + 86400000).getUTCDate() !== 1)
+      throw new PayrollEngineError('O motor mensal aceita competências completas de 2026.', 'UNSUPPORTED_PAYROLL_MONTH');
+    if (!input.regime || !payrollRegimes.includes(input.regime) || input.regime === 'SPECIAL')
+      throw new PayrollEngineError('Regime contributivo especial ou desconhecido exige tratamento próprio.', 'UNSUPPORTED_PAYROLL_REGIME');
+    if (input.attendance?.overtime?.length || input.attendance?.nightWork?.length ||
+        input.attendance?.absences?.length || input.leave?.length)
+      throw new PayrollEngineError('Use faltas conferidas e rubricas pecuniárias previamente apuradas.', 'UNSUPPORTED_MONTHLY_ADJUSTMENT');
+    const components = (input.segments ?? []).flatMap(segment => segment.components);
+    const references = input.segments ? monthlyLineIds(input) : [];
+    const all = [...(input.monthlyOpening?.lineIds ?? []), ...references];
+    if (new Set(all).size !== all.length)
+      throw new PayrollEngineError('Cada linha mensal deve ter um identificador único.', 'DUPLICATE_MONTHLY_LINE');
+    if (references.length + (input.monthlyOpening?.lineCount ?? 0) > 200)
+      throw new PayrollEngineError('O conjunto mensal admite até 200 linhas.', 'MONTHLY_LINE_LIMIT');
+    for (const component of components) {
+      const code = monthlyCode(component.code);
+      if (code === 'BASE_SALARY' || (component.kind === 'DEDUCTION' && !['VOLUNTARY_DEDUCTION', 'OTHER_DEDUCTION'].includes(code)))
+        throw new PayrollEngineError('Rubrica mensal incompatível com o tipo de lançamento.', 'UNKNOWN_MONTHLY_RUBRIC');
+      if (component.kind === 'EARNING') assertMonthlyRubric(component.code, component.amount, component.evidence);
+    }
+    for (const item of input.deductions ?? []) {
+      if (!(item.category === 'LOAN' && item.code.startsWith('LOAN_')) &&
+          !['VOLUNTARY_DEDUCTION', 'OTHER_DEDUCTION'].includes(monthlyCode(item.code)))
+        throw new PayrollEngineError('Rubrica de desconto mensal desconhecida.', 'UNKNOWN_MONTHLY_RUBRIC');
+    }
+  }
   if (
     !date(rules.effectiveFrom) ||
     rules.effectiveFrom > input.period.startDate ||
@@ -176,18 +208,22 @@ export function validateInput(input: PayrollEngineInput): void {
         'Salary history segments must be split at month boundaries.',
         'INVALID_SALARY_SEGMENT',
       );
-    const salary = Money.parse(segment.baseSalary);
-    if (salary.isNegative())
-      throw new PayrollEngineError('Base salary cannot be negative.', 'INVALID_SALARY');
+    Money.validateInput(segment.baseSalary, 'Base salary');
     for (const component of segment.components ?? []) {
+      if (input.christmas && isChristmas(component.code))
+        throw new PayrollEngineError('A rubrica Natal já integra a preparação.', 'DUPLICATE_CHRISTMAS');
       requireText(component.code, 'component code');
       requireText(component.sourceReference, 'component source reference');
-      const amount = Money.parse(component.amount);
-      if (amount.isNegative())
-        throw new PayrollEngineError('Component amounts cannot be negative.', 'INVALID_COMPONENT');
+      Money.validateInput(component.amount, 'Component amount');
       if (!['EARNING', 'DEDUCTION'].includes(component.kind))
         throw new PayrollEngineError('Unsupported component kind.', 'INVALID_COMPONENT');
     }
+  }
+  if (input.christmas) {
+    requireText(input.christmas.id, 'Christmas component identifier');
+    if (!isChristmas(input.christmas.code) || input.period.startDate.slice(0, 7) !== input.period.endDate.slice(0, 7))
+      throw new PayrollEngineError('A rubrica Natal exige um período de um único mês.', 'INVALID_CHRISTMAS');
+    Money.validateInput(input.christmas.amount, 'Christmas component amount');
   }
   if (!input.segments?.length)
     throw new PayrollEngineError(
@@ -205,14 +241,14 @@ export function validateInput(input: PayrollEngineInput): void {
   for (const absence of input.attendance?.absences ?? []) {
     requireText(absence.code, 'absence code');
     requireText(absence.sourceReference, 'absence source reference');
-    if (Money.parse(absence.amount).isNegative())
-      throw new PayrollEngineError('Absence adjustments cannot be negative.', 'INVALID_ATTENDANCE');
+    Money.validateInput(absence.amount, 'Absence adjustment');
   }
   for (const item of input.attendance?.overtime ?? []) {
     requireText(item.code, 'overtime code');
     requireText(item.sourceReference, 'overtime source reference');
     requireText(item.category, 'overtime category');
-    if (Money.parse(item.hours).isNegative() || Money.parse(item.hourlyRate).isNegative())
+    Money.validateInput(item.hourlyRate, 'Overtime hourly rate');
+    if (Money.parse(item.hours).isNegative())
       throw new PayrollEngineError(
         'Overtime hours and rates cannot be negative.',
         'INVALID_ATTENDANCE',
@@ -231,7 +267,8 @@ export function validateInput(input: PayrollEngineInput): void {
   for (const item of input.attendance?.nightWork ?? []) {
     requireText(item.code, 'night work code');
     requireText(item.sourceReference, 'night work source reference');
-    if (Money.parse(item.hours).isNegative() || Money.parse(item.hourlyRate).isNegative())
+    Money.validateInput(item.hourlyRate, 'Night work hourly rate');
+    if (Money.parse(item.hours).isNegative())
       throw new PayrollEngineError(
         'Night work hours and rates cannot be negative.',
         'INVALID_ATTENDANCE',
@@ -251,11 +288,8 @@ export function validateInput(input: PayrollEngineInput): void {
     requireText(item.code, 'deduction code');
     requireText(item.sourceReference, 'deduction source reference');
     requireText(item.category, 'deduction category');
-    if (
-      !Number.isSafeInteger(item.priority) ||
-      item.priority < 0 ||
-      Money.parse(item.requestedAmount).isNegative()
-    )
+    Money.validateInput(item.requestedAmount, 'Requested deduction');
+    if (!Number.isSafeInteger(item.priority) || item.priority < 0)
       throw new PayrollEngineError(
         'Deduction amount and priority must be non-negative.',
         'INVALID_DEDUCTION',

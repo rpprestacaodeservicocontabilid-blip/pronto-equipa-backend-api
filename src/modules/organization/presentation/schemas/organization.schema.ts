@@ -124,7 +124,8 @@ const schemas: Record<OrganizationEntityType, z.ZodTypeAny> = {
     data: z
       .object({
         establishmentId: id.nullable().optional(),
-        workingWeekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
+        workingWeekdays: z.array(z.number().int().min(0).max(7)).min(1).max(7)
+          .transform(days => [...new Set(days.map(day => day % 7))]),
         legalRuleVersionId: z.string().max(120).nullable().optional(),
         description: z.string().max(1000).optional(),
       })

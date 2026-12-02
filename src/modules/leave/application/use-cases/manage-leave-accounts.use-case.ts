@@ -93,6 +93,7 @@ export class ManageLeaveAccountsUseCase {
       accountId: string;
       days: number;
       reason: string;
+      year?: number;
       referenceId?: string | null;
     },
   ): Promise<{ movementId: number }> {
@@ -106,6 +107,7 @@ export class ManageLeaveAccountsUseCase {
       accountId: input.accountId,
       days: input.days,
       reason: input.reason,
+      year: input.year,
       referenceId: input.referenceId,
       actorUserId: input.actorUserId,
     });
@@ -174,10 +176,10 @@ export class ManageLeaveAccountsUseCase {
     return this.repository.listAccounts(companyId, query);
   }
 
-  /** Saldo composto do ledger (fonte de verdade — RN-010). */
-  async getBalance(companyId: number, accountId: string) {
+  /** Saldo do ano, calculado com os direitos, ajustes e pedidos aprovados. */
+  async getBalance(companyId: number, accountId: string, year?: number) {
     await this.requireAccount(companyId, accountId);
-    const balance = await this.repository.getBalance(companyId, accountId);
+    const balance = await this.repository.getBalance(companyId, accountId, year);
     if (!balance) throw new LeaveNotFoundError('Leave account');
     return balance;
   }

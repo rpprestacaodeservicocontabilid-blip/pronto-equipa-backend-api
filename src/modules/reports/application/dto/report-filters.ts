@@ -5,4 +5,6 @@ export interface ReportFilters {
   departmentId?: number;
   status?: string;
   limit?: number;
+  month?: string;
+  days?: number;
 }

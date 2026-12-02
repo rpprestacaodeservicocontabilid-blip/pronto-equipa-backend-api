@@ -1,6 +1,7 @@
 import { DataTypes, Model, Optional } from 'sequelize';
 
 import { sequelize } from '../../../../../infra/database/index';
+import type { CompanyProfile } from '../../../domain/entities/company';
 
 export interface CompanyModelAttributes {
   id: number;
@@ -13,13 +14,16 @@ export interface CompanyModelAttributes {
   timezone: string;
   locale: string;
   settings: Record<string, unknown> | null;
+  profile: CompanyProfile | null;
+  isDemo: boolean;
+  bankDetails: Record<string, string | null | undefined> | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
 export interface CompanyModelCreationAttributes extends Optional<
   CompanyModelAttributes,
-  'id' | 'nif' | 'email' | 'phone' | 'settings' | 'createdAt' | 'updatedAt'
+  'id' | 'nif' | 'email' | 'phone' | 'settings' | 'profile' | 'isDemo' | 'bankDetails' | 'createdAt' | 'updatedAt'
 > {}
 
 export class CompanyModel
@@ -41,6 +45,9 @@ export class CompanyModel
   declare locale: string;
 
   declare settings: Record<string, unknown> | null;
+  declare profile: CompanyProfile | null;
+  declare isDemo: boolean;
+  declare bankDetails: CompanyModelAttributes['bankDetails'];
 
   declare createdAt: Date;
   declare updatedAt: Date;
@@ -55,7 +62,7 @@ CompanyModel.init(
     },
 
     name: {
-      type: DataTypes.STRING(150),
+      type: DataTypes.STRING(200),
       allowNull: false,
     },
 
@@ -102,6 +109,9 @@ CompanyModel.init(
       type: DataTypes.JSON,
       allowNull: true,
     },
+    profile: { type: DataTypes.JSON, allowNull: true },
+    bankDetails: { type: DataTypes.JSON, allowNull: true },
+    isDemo: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
 
     createdAt: {
       type: DataTypes.DATE,

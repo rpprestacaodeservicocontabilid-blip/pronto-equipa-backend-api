@@ -1,4 +1,5 @@
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
+import { businessDate } from '../../../../shared/utils/business-date';
 import {
   EmploymentContract,
   EmploymentContractProps,
@@ -94,7 +95,7 @@ export class ManageContractsUseCase {
       const effectiveDate = String(input.payload.effectiveDate);
       ContractPeriod.create(effectiveDate, null);
       if (
-        effectiveDate < new Date().toISOString().slice(0, 10) ||
+        effectiveDate < businessDate() ||
         effectiveDate < contract.startDate
       ) {
         const { ValidationError } = await import('../../../../shared/errors/app.error');
@@ -145,14 +146,6 @@ export class ManageContractsUseCase {
       payload: Record<string, unknown>;
     },
   ) {
-    if (input.recordType === 'RENEWAL') {
-      const contract = await this.get(input.companyId, input.id);
-      if (!contract.endDate || String(input.payload.newEndDate ?? '') <= contract.endDate) {
-        const { ValidationError } = await import('../../../../shared/errors/app.error');
-        throw new ValidationError('Renewal end date must extend the current contract term.');
-      }
-      ContractPeriod.create(contract.startDate, String(input.payload.newEndDate));
-    }
     if (input.recordType === 'AMENDMENT') {
       const effectiveDate = String(input.payload.effectiveDate ?? '');
       ContractPeriod.create(effectiveDate, null);
@@ -168,7 +161,7 @@ export class ManageContractsUseCase {
       const startDate = String(input.payload.startDate ?? '');
       const endDate = input.payload.endDate ? String(input.payload.endDate) : null;
       ContractPeriod.create(startDate, endDate);
-      const today = new Date().toISOString().slice(0, 10);
+      const today = businessDate();
       if (startDate > today || startDate < contract.startDate) {
         const { ValidationError } = await import('../../../../shared/errors/app.error');
         throw new ValidationError('Suspension must start within the effective contract period.');
@@ -188,7 +181,9 @@ export class ManageContractsUseCase {
       action: `contracts.${input.recordType.toLowerCase()}`,
       entityType: 'employment_contract',
       entityId: input.id,
-      after: { version: updated.version, ...input.payload },
+      after: { version: updated.version, ...input.payload,
+        ...(input.recordType === 'RENEWAL' ? { successorContractId: updated.id } : {}),
+      },
     });
     return updated;
   }
@@ -231,12 +226,25 @@ export class ManageContractsUseCase {
     await this.get(companyId, id);
   }
 
-  expiring(companyId: number, days: number) {
+  expiring(companyId: number, query: { days?: number; page: number; limit: number }, compliance = false) {
     return this.repository.list(companyId, {
-      page: 1,
-      limit: 100,
-      status: 'ACTIVE',
-      expiringWithinDays: days,
+      page: query.page,
+      limit: query.limit,
+      expiration: compliance ? 'compliance' : 'upcoming',
+      expiringWithinDays: query.days,
     });
+  }
+
+  expirationWindows(companyId: number) {
+    return this.repository.getExpirationWindows(companyId);
+  }
+
+  async setExpirationWindows(companyId: number, actorUserId: number, windows: number[]) {
+    const saved = await this.repository.setExpirationWindows(companyId, windows);
+    await this.audit.record({
+      companyId, actorUserId, action: 'contracts.expiration_windows.updated',
+      entityType: 'company', entityId: companyId, after: { windows: saved },
+    });
+    return saved;
   }
 }

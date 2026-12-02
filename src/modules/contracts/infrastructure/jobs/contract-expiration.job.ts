@@ -2,9 +2,10 @@ import { CronJob } from 'cron';
 import { logger } from '../../../../config/logger';
 import { CompanyModel } from '../../../tenancy/infrastructure/persistence/models/company.model';
 import { SequelizeContractRepository } from '../persistence/repositories/sequelize-contract.repository';
+import { businessDate, BUSINESS_TIME_ZONE } from '../../../../shared/utils/business-date';
 
 export class ContractExpirationJob {
-  static readonly timezone = 'Africa/Luanda';
+  static readonly timezone = BUSINESS_TIME_ZONE;
   private readonly repository = new SequelizeContractRepository();
   private readonly job = new CronJob(
     '0 0 2 * * *',
@@ -31,7 +32,7 @@ export class ContractExpirationJob {
   }
 
   async run(
-    asOfDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Luanda' }).format(new Date()),
+    asOfDate = businessDate(),
   ): Promise<number> {
     const companies = await CompanyModel.findAll({
       attributes: ['id'],
@@ -39,7 +40,6 @@ export class ContractExpirationJob {
     });
     let generated = 0;
     for (const company of companies) {
-      await this.repository.expireEndedContracts(company.id, asOfDate);
       generated += await this.repository.generateExpirationAlerts(company.id, asOfDate);
     }
     return generated;

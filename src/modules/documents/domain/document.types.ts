@@ -61,3 +61,5 @@ export const DOCUMENT_PERMISSIONS = {
   storage: 'documents:storage:read',
   audit: 'documents:audit:read',
 } as const;
+export const MAX_DOCUMENT_FILE_BYTES = 10 * 1024 * 1024;
+export const DOCUMENT_LINK_SECONDS = 60;

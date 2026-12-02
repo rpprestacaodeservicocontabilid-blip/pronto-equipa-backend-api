@@ -21,7 +21,11 @@ export class PayrollRunModel extends Model {
   declare status: RunStatus;
   declare version: number;
   declare requestHash: string;
+  declare preparationVersion: number;
+  declare year: number;
+  declare month: number;
 }
+export class PayrollYearModel extends Model {}
 export class PayrollEmployeeResultModel extends Model {}
 export class PayrollInputSnapshotModel extends Model {}
 export class PayrollOutboxModel extends Model {}
@@ -31,6 +35,11 @@ const identity = () => ({
   companyId: { type: DataTypes.INTEGER, allowNull: false },
 });
 const money = () => ({ type: DataTypes.DECIMAL(18, 2), allowNull: false });
+PayrollYearModel.init({
+  ...identity(),
+  year: { type: DataTypes.INTEGER, allowNull: false },
+}, { sequelize, tableName: 'payroll_years', updatedAt: false,
+  indexes: [{ unique: true, fields: ['companyId', 'year'], name: 'uq_payroll_year_tenant' }] });
 PayrollPeriodModel.init(
   {
     ...identity(),
@@ -56,12 +65,21 @@ PayrollRunModel.init(
     idempotencyKey: { type: DataTypes.STRING(100), allowNull: false },
     requestHash: { type: DataTypes.STRING(64), allowNull: false },
     originalRunId: { type: DataTypes.UUID, allowNull: true },
+    preparationVersion: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+    year: { type: DataTypes.INTEGER, allowNull: false },
+    month: { type: DataTypes.INTEGER, allowNull: false },
+    sequence: { type: DataTypes.INTEGER, allowNull: false },
+    monthlyPreparation: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+    approvalResetVersion: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     reason: { type: DataTypes.STRING(1000), allowNull: true },
   },
   {
     sequelize,
     tableName: 'payroll_runs',
-    indexes: [{ unique: true, fields: ['companyId', 'idempotencyKey'] }],
+    indexes: [
+      { unique: true, fields: ['companyId', 'idempotencyKey'] },
+      { unique: true, fields: ['companyId', 'year', 'month', 'sequence'], name: 'uq_payroll_month_sequence' },
+    ],
   },
 );
 PayrollEmployeeResultModel.init(
@@ -88,13 +106,14 @@ PayrollInputSnapshotModel.init(
     runId: { type: DataTypes.UUID, allowNull: false },
     employeeId: { type: DataTypes.UUID, allowNull: false },
     inputHash: { type: DataTypes.STRING(64), allowNull: false },
+    preparationVersion: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
     snapshotData: { type: DataTypes.JSON, allowNull: false },
   },
   {
     sequelize,
     tableName: 'payroll_input_snapshots',
     updatedAt: false,
-    indexes: [{ unique: true, fields: ['companyId', 'runId', 'employeeId'] }],
+    indexes: [{ unique: true, fields: ['companyId', 'runId', 'employeeId', 'preparationVersion'], name: 'uq_payroll_input_preparation' }],
   },
 );
 PayrollOutboxModel.init(

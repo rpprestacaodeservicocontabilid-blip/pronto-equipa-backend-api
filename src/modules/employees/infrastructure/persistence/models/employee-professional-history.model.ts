@@ -6,6 +6,11 @@ interface EmployeeProfessionalHistoryAttributes {
   companyId: number;
   employeeId: string;
   departmentId: number | null;
+  organizationDepartmentId: string | null;
+  jobFunctionId: string | null;
+  costCenterId: string | null;
+  workEstablishmentId: string | null;
+  baseSalary: string | null;
   jobTitle: string | null;
   jobCategory: string | null;
   effectiveFrom: Date;
@@ -20,7 +25,7 @@ export class EmployeeProfessionalHistoryModel
     EmployeeProfessionalHistoryAttributes,
     Optional<
       EmployeeProfessionalHistoryAttributes,
-      'id' | 'effectiveTo' | 'reason' | 'changedBy' | 'createdAt'
+      'id' | 'effectiveTo' | 'reason' | 'changedBy' | 'createdAt' | 'baseSalary' | 'organizationDepartmentId' | 'jobFunctionId' | 'costCenterId' | 'workEstablishmentId'
     >
   >
   implements EmployeeProfessionalHistoryAttributes
@@ -29,6 +34,11 @@ export class EmployeeProfessionalHistoryModel
   declare companyId: number;
   declare employeeId: string;
   declare departmentId: number | null;
+  declare organizationDepartmentId: string | null;
+  declare jobFunctionId: string | null;
+  declare costCenterId: string | null;
+  declare workEstablishmentId: string | null;
+  declare baseSalary: string | null;
   declare jobTitle: string | null;
   declare jobCategory: string | null;
   declare effectiveFrom: Date;
@@ -52,6 +62,11 @@ EmployeeProfessionalHistoryModel.init(
       references: { model: 'employees', key: 'id' },
     },
     departmentId: { type: DataTypes.INTEGER.UNSIGNED, allowNull: true },
+    organizationDepartmentId: { type: DataTypes.UUID, allowNull: true },
+    jobFunctionId: { type: DataTypes.UUID, allowNull: true },
+    costCenterId: { type: DataTypes.UUID, allowNull: true },
+    workEstablishmentId: { type: DataTypes.UUID, allowNull: true },
+    baseSalary: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
     jobTitle: { type: DataTypes.STRING(150), allowNull: true },
     jobCategory: { type: DataTypes.STRING(100), allowNull: true },
     effectiveFrom: { type: DataTypes.DATEONLY, allowNull: false },

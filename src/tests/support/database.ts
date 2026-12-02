@@ -33,6 +33,7 @@ const SEED_MIGRATIONS = [
   '20261109000017-seed-salary-structure-permissions.js',
   '20261113000001-seed-payroll-permissions.js',
   '20261113000003-seed-payroll-workflow-permissions.js',
+  '20261130000007-add-absence-permissions.js',
 ] as const;
 
 interface SeedMigration {

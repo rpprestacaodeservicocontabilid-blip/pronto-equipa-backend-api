@@ -6,6 +6,7 @@ export interface MembershipSummary {
   companyId: number;
   userId: number;
   roleId: number;
+  roleName?: string | null;
   memberStatus: string;
   companyStatus: string;
 }

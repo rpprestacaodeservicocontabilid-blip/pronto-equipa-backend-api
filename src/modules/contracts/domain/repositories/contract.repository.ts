@@ -7,6 +7,8 @@ export interface ContractListQuery {
   status?: string;
   typeCode?: string;
   expiringWithinDays?: number;
+  expiration?: 'upcoming' | 'compliance';
+  asOfDate?: string;
 }
 
 export interface ContractRecord {
@@ -35,7 +37,7 @@ export interface ContractRepository {
     companyId: number,
     query: ContractListQuery,
   ): Promise<{
-    data: EmploymentContractProps[];
+    data: (EmploymentContractProps & { daysRemaining?: number; alertWindow?: number | null })[];
     pagination: { page: number; limit: number; total: number; totalPages: number };
   }>;
   updateDraft(
@@ -81,5 +83,6 @@ export interface ContractRepository {
   ): Promise<ContractType>;
   verifyEmployee(companyId: number, employeeId: string): Promise<boolean>;
   generateExpirationAlerts(companyId: number, asOfDate: string): Promise<number>;
-  expireEndedContracts(companyId: number, asOfDate: string): Promise<number>;
+  getExpirationWindows(companyId: number): Promise<number[]>;
+  setExpirationWindows(companyId: number, windows: number[]): Promise<number[]>;
 }

@@ -1,0 +1,63 @@
+{
+  "DETAILED": {
+    "file": "irt-a2.1-detalhado.xlsx",
+    "sheet": "Mapa de Remunerações",
+    "columns": {
+      "A": "nif",
+      "B": "name",
+      "C": "inss",
+      "D": "province",
+      "E": "municipality",
+      "F": "originalBase",
+      "G": "baseCut",
+      "H": "MEAL",
+      "I": "TRANSPORT",
+      "M": "manualExcess",
+      "N": ["mealExcess", "transportExcess"],
+      "O": "CASH_SHORTAGE",
+      "P": "HOUSING",
+      "R": "VACATION",
+      "S": "OVERTIME",
+      "T": "ATTIRE",
+      "U": "REPRESENTATION",
+      "V": "BONUS",
+      "W": "CHRISTMAS",
+      "X": ["COMMISSION", "OTHER_SUBJECT"],
+      "Y": "gross",
+      "Z": "manualInss",
+      "AA": "inssBase",
+      "AC": "inssEmployee",
+      "AD": "irtBase",
+      "AF": "irt"
+    },
+    "locations": {
+      "provinceRange": "Provincia",
+      "provinceDescription": "B"
+    }
+  },
+  "SIMPLIFIED": {
+    "file": "irt-a2.1-simplificado.xlsx",
+    "sheet": "Mapa de Remunerações",
+    "columns": {
+      "A": "nif",
+      "B": "name",
+      "C": "inss",
+      "D": "province",
+      "E": "municipality",
+      "F": "effectiveBase",
+      "G": "exemptBenefits",
+      "H": "otherTaxable",
+      "I": "gross",
+      "J": "inssBase",
+      "K": "inssExempt",
+      "L": "inssEmployee",
+      "M": "irtBase",
+      "N": "irtExempt",
+      "O": "irt"
+    },
+    "locations": {
+      "provinceRange": "Provincia",
+      "provinceDescription": "B"
+    }
+  }
+}

@@ -10,7 +10,22 @@ import {
   payrollRunSchema as run,
 } from '../schemas/payroll.schema';
 import { PayrollWorkflowService } from '../../application/use-cases/payroll-workflow.service';
-import { simulateSamplePayroll } from '../../../payroll-engine/presentation/internal/payroll-simulation.operation';
+import { estimateDaytimeOvertime, monthlyRubrics, simulateSamplePayroll } from '../../../payroll-engine/presentation/internal/payroll-simulation.operation';
+import { ao2026Definition } from '../../../payroll-engine/domain/rules/ao-2026';
+import { exportInss, exportIrt } from '../../infrastructure/adapters/payroll-statutory-exports';
+import { exportBai } from '../../infrastructure/adapters/sequelize-bai-export';
+import { loadEmploymentDeclaration } from '../../infrastructure/adapters/sequelize-employment-declaration';
+import { renderEmploymentDeclaration } from '../../infrastructure/employment-declaration-renderer';
+import { declarationFormats } from '../../domain/employment-declaration';
+
+const christmasEntry = z.object({
+  employeeId: id, fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  confirmedMonths: z.number().int().min(0).max(12), confirmEffectiveService: z.literal(true),
+}).strict();
+const christmasTerms = { expectedVersion: z.number().int().positive(), percentage: z.union([z.literal(50), z.literal(100)]) };
+const individualChristmas = christmasEntry.extend({ ...christmasTerms, foundation: z.string().trim().max(1000).optional() });
+const batchChristmas = z.object({ ...christmasTerms, foundation: z.string().trim().max(200).optional(),
+  items: z.array(christmasEntry).min(1).max(5000) }).strict();
 
 export function createPayrollRoutes(options: {
   requirePermission: (permission: string) => RequestHandler;
@@ -26,6 +41,8 @@ export function createPayrollRoutes(options: {
     options.requirePermission('payroll:runs:create'),
     handler(simulateSamplePayroll),
   );
+  routes.get('/engine/profile', options.requirePermission('payroll:read'), handler(async () => ao2026Definition));
+  routes.post('/engine/daytime-overtime', options.requirePermission('payroll:read'), handler(estimateDaytimeOvertime));
   for (const entity of ['periods', 'runs'] as const) {
     routes.get(
       `/${entity}`,
@@ -55,6 +72,10 @@ export function createPayrollRoutes(options: {
       201,
     ),
   );
+  routes.get('/years', options.requirePermission('payroll:read'), handler((_req, tenant) =>
+    repository.listYears(tenant)));
+  routes.post('/years', options.requirePermission('payroll:periods:create'), handler((req, tenant, actor) =>
+    repository.createYear(tenant, actor, z.object({ year: z.number().int().min(2000).max(2100) }).strict().parse(req.body).year)));
   for (const action of ['open', 'close'] as const)
     routes.post(
       `/periods/:id/${action}`,
@@ -123,6 +144,37 @@ export function createPayrollRoutes(options: {
       202,
     ),
   );
+  const readPreparation = options.requirePermission('payroll:results:read-sensitive');
+  const writePreparation = options.requirePermission('payroll:runs:validate');
+  routes.put('/runs/:id/preparation/:employeeId/rubrics', readPreparation, writePreparation,
+    handler((req, tenant, actor) => {
+      const input = version.extend({ rubrics: monthlyRubrics }).strict().parse(req.body);
+      return repository.setMonthlyRubrics(tenant, actor, id.parse(req.params.id), id.parse(req.params.employeeId),
+        input.expectedVersion, input.rubrics);
+    }, 'payroll.rubrics.prepared'));
+  routes.post('/periods/:id/preparation', readPreparation, writePreparation,
+    options.requirePermission('payroll:runs:create'), handler((req, tenant, actor) => {
+      const input = z.object({ employeeId: id.optional() }).strict().parse(req.body ?? {});
+      return repository.prepareMonth(tenant, actor, id.parse(req.params.id), input.employeeId);
+    }, 'payroll.preparation.loaded'));
+  routes.post('/runs/:id/return-to-draft', options.requirePermission('payroll:approvals:approve'),
+    handler((req, tenant, actor) => {
+      const input = version.extend({ reason: z.string().trim().min(3).max(1000) }).strict().parse(req.body);
+      return repository.returnToDraft(tenant, actor, id.parse(req.params.id), input.expectedVersion, input.reason);
+    }, 'payroll.run.returned-to-draft'));
+  routes.get('/runs/:id/preparation', readPreparation, handler((req, tenant) =>
+    repository.getPreparation(tenant, id.parse(req.params.id))));
+  routes.post('/runs/:id/preparation', readPreparation, writePreparation, handler((req, tenant, actor) =>
+    repository.preparePayroll(tenant, actor, id.parse(req.params.id), version.parse(req.body).expectedVersion),
+    'payroll.preparation.refreshed'));
+  routes.post('/runs/:id/christmas', readPreparation, writePreparation, handler((req, tenant, actor) => {
+    const { expectedVersion, percentage, foundation, ...entry } = individualChristmas.parse(req.body);
+    return repository.applyChristmas(tenant, actor, id.parse(req.params.id),
+      { expectedVersion, percentage, foundation, items: [entry] }, false);
+  }, 'payroll.christmas.prepared'));
+  routes.post('/runs/:id/christmas/batch', readPreparation, writePreparation, handler((req, tenant, actor) =>
+    repository.applyChristmas(tenant, actor, id.parse(req.params.id), batchChristmas.parse(req.body), true),
+    'payroll.christmas.batch-prepared'));
   for (const action of ['process', 'retry-failed'] as const)
     routes.post(
       `/runs/:id/${action}`,
@@ -163,16 +215,22 @@ export function createPayrollRoutes(options: {
       }, `payroll.run.${action}`),
     );
   }
+  routes.post('/runs/:id/annul', options.requirePermission('payroll:closing:execute'),
+    handler((req, tenant, actor) => {
+      const input = version.extend({ reason: z.string().trim().min(1).max(1000) }).strict().parse(req.body);
+      return repository.annul(tenant, actor, id.parse(req.params.id), input.expectedVersion, input.reason);
+    }, 'payroll.run.annulled'));
   for (const resource of [
     'progress',
     'issues',
     'results',
     'summary',
     'closing',
+    'annulment',
     'history',
     'payment-instructions',
   ] as const) {
-    const permission = ['results', 'closing'].includes(resource)
+    const permission = ['results', 'closing', 'annulment'].includes(resource)
       ? 'payroll:results:read-sensitive'
       : resource === 'payment-instructions'
         ? 'payroll:payments:read'
@@ -277,6 +335,121 @@ export function createPayrollRoutes(options: {
       ),
     );
   routes.post(
+    '/irt/exports',
+    options.requirePermission('payroll:export'),
+    options.requirePermission('payroll:results:read-sensitive'),
+    async (req, res, next) => {
+      try {
+        const companyId = req.tenant?.companyId;
+        const actorUserId = req.user?.userId;
+        if (!actorUserId || !companyId) throw new UnauthorizedError();
+        const { month, model, mapIngombota } = z.object({
+          month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+          model: z.enum(['DETAILED', 'SIMPLIFIED']),
+          mapIngombota: z.boolean().default(false),
+        }).strict().parse(req.body);
+        const { buffer, count } = await exportIrt(companyId, month, model, mapIngombota);
+        await options.audit.record({
+          companyId, actorUserId, action: 'payroll.irt.exported', entityType: 'payroll',
+          after: { month, model, mapIngombota, count },
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="irt-${month}-${model.toLowerCase()}.xlsx"`);
+        res.send(buffer);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+  routes.post(
+    '/inss/exports',
+    options.requirePermission('payroll:export'),
+    options.requirePermission('payroll:results:read-sensitive'),
+    async (req, res, next) => {
+      try {
+        const companyId = req.tenant?.companyId;
+        const actorUserId = req.user?.userId;
+        if (!actorUserId || !companyId) throw new UnauthorizedError();
+        const { month } = z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/) }).strict().parse(req.body);
+        const { buffer, filename, count } = await exportInss(companyId, month);
+        await options.audit.record({
+          companyId, actorUserId, action: 'payroll.inss.exported', entityType: 'payroll', after: { month, count },
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'text/plain; charset=us-ascii');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(buffer);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+  routes.post(
+    '/bai/exports',
+    options.requirePermission('payroll:export'),
+    options.requirePermission('payroll:results:read-sensitive'),
+    async (req, res, next) => {
+      try {
+        const companyId = req.tenant?.companyId;
+        const actorUserId = req.user?.userId;
+        if (!actorUserId || !companyId) throw new UnauthorizedError();
+        const input = z.object({
+          periodId: id,
+          runIds: z.array(id).min(1).refine(values => new Set(values).size === values.length).optional(),
+          paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+          reference: z.string().trim().min(3).max(200),
+        }).strict().parse(req.body);
+        const { buffer, count } = await exportBai(companyId, input);
+        await options.audit.record({
+          companyId, actorUserId, action: 'payroll.bai.exported', entityType: 'payroll', entityId: input.periodId,
+          after: { count },
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', 'application/vnd.ms-excel');
+        res.setHeader('Content-Disposition', 'attachment; filename="bai-salarios.xls"');
+        res.send(buffer);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+  routes.post(
+    '/employment-declarations',
+    options.requirePermission('payroll:export'),
+    options.requirePermission('payroll:results:read-sensitive'),
+    async (req, res, next) => {
+      try {
+        const companyId = req.tenant?.companyId;
+        const actorUserId = req.user?.userId;
+        if (!actorUserId || !companyId) throw new UnauthorizedError();
+        const { format, ...input } = z.object({
+          employeeId: id,
+          referenceMonth: z.string(),
+          issueDate: z.string().optional(),
+          location: z.string(),
+          purpose: z.string(),
+          signatoryName: z.string(),
+          signatoryRole: z.string(),
+          format: z.enum(declarationFormats),
+        }).strict().parse(req.body);
+        const document = await loadEmploymentDeclaration(companyId, input);
+        const buffer = await renderEmploymentDeclaration(document, format);
+        await options.audit.record({
+          companyId, actorUserId, action: 'payroll.employment-declaration.generated', entityType: 'employee',
+          entityId: input.employeeId, after: { referenceMonth: document.referenceMonth, issueDate: document.issueDate, format },
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Type', format === 'PDF' ? 'application/pdf'
+          : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+        res.setHeader('Content-Disposition', `attachment; filename="declaracao-vinculo-laboral-${document.referenceMonth}.${format.toLowerCase()}"`);
+        res.send(buffer);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+  routes.post(
     '/exports',
     options.requirePermission('payroll:export'),
     options.requirePermission('payroll:results:read-sensitive'),
@@ -287,6 +460,7 @@ export function createPayrollRoutes(options: {
             runId: id,
             format: z.enum(['PDF', 'XLSX']),
             idempotencyKey: z.string().min(1).max(100),
+            fitToOnePage: z.boolean().default(false),
           })
           .strict()
           .parse(req.body);
@@ -296,6 +470,7 @@ export function createPayrollRoutes(options: {
           input.runId,
           input.format,
           input.idempotencyKey,
+          input.fitToOnePage,
         );
       },
       'payroll.export.requested',

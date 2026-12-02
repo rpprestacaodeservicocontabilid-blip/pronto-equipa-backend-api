@@ -88,11 +88,18 @@ describe('LeaveDaysCalculator', () => {
     });
     // 02..08: 5 úteis − 04 (quarta feriada) + 07 (sábado especial) = 5
     expect(calculator.countWorkingDays('2026-03-02', '2026-03-08')).toBe(5);
+    expect(calculator.suggestWorkingDays('2026-03-02', '2026-03-08')).toBe(4);
   });
 
   it('rejects periods with no working days', () => {
     const calculator = new LeaveDaysCalculator();
     expect(() => calculator.countWorkingDays('2026-03-07', '2026-03-08')).toThrow(ValidationError);
+  });
+
+  it('suggests zero when there are no working days and recognises Sunday as 7', () => {
+    expect(new LeaveDaysCalculator().suggestWorkingDays('2026-03-07', '2026-03-08')).toBe(0);
+    const sunday = new LeaveDaysCalculator({ workingWeekdays: [7], exceptions: {} });
+    expect(sunday.suggestWorkingDays('2026-03-07', '2026-03-08')).toBe(1);
   });
 });
 

@@ -34,6 +34,7 @@ storage
 
 # Build
 dist
+resources/bai/renderer/target
 build
 *.tsbuildinfo
 

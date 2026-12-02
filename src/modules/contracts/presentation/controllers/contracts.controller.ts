@@ -1,4 +1,4 @@
-import { createContractTypeSchema } from '../schemas/contract.schema';
+import { createContractTypeSchema, expiringContractsSchema } from '../schemas/contract.schema';
 import { Request, Response } from 'express';
 import { ManageContractsUseCase } from '../../application/use-cases/manage-contracts.use-case';
 import { CreateContractDto, UpdateDraftDto } from '../schemas/contract.schema';
@@ -90,13 +90,13 @@ export class ContractsController {
   async renew(req: Request, res: Response): Promise<void> {
     const context = this.context(req, res);
     if (!context) return;
-    const body = req.body as { expectedVersion: number; newEndDate: string; reason: string };
+    const body = req.body as { expectedVersion: number; newEndDate: string; reason: string; contractNumber?: string };
     const data = await this.contracts.addRecord({
       ...context,
       id: req.params.id,
       expectedVersion: body.expectedVersion,
       recordType: 'RENEWAL',
-      payload: { newEndDate: body.newEndDate, reason: body.reason },
+      payload: { newEndDate: body.newEndDate, reason: body.reason, ...(body.contractNumber ? { contractNumber: body.contractNumber } : {}) },
     });
     res.status(201).json({ success: true, data });
   }
@@ -165,13 +165,26 @@ export class ContractsController {
     res.status(200).json({ success: true, data });
   }
 
-  async expiring(req: Request, res: Response): Promise<void> {
+  async expiring(req: Request, res: Response, compliance = false): Promise<void> {
     const companyId = this.companyId(res);
     if (companyId === null) return;
     res.status(200).json({
       success: true,
-      ...(await this.contracts.expiring(companyId, Number(req.query.days))),
+      ...(await this.contracts.expiring(companyId, expiringContractsSchema.parse(req.query), compliance)),
     });
+  }
+
+  async expirationWindows(_req: Request, res: Response): Promise<void> {
+    const companyId = this.companyId(res);
+    if (companyId === null) return;
+    res.json({ success: true, data: { windows: await this.contracts.expirationWindows(companyId) } });
+  }
+
+  async setExpirationWindows(req: Request, res: Response): Promise<void> {
+    const actor = this.context(req, res);
+    if (!actor) return;
+    const windows = await this.contracts.setExpirationWindows(actor.companyId, actor.actorUserId, req.body.windows);
+    res.json({ success: true, data: { windows } });
   }
 
   async types(req: Request, res: Response): Promise<void> {

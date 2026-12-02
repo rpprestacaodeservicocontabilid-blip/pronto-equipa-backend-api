@@ -56,6 +56,9 @@ import { createEmployeesModule } from '../modules/employees/employees.module';
 import { createContractsModule } from '../modules/contracts/contracts.module';
 import { createOrganizationModule } from '../modules/organization/organization.module';
 import { createLeaveModule } from '../modules/leave/leave.module';
+import { createDisciplinaryRoutes } from '../modules/disciplinary/presentation/disciplinary.routes';
+import { createCessationRoutes } from '../modules/cessation/presentation/cessation.routes';
+import { createRentRoutes } from '../modules/rent/presentation/rent.routes';
 import { createAttendanceModule } from '../modules/attendance/attendance.module';
 import { createLoansModule } from '../modules/loans/loans.module';
 import { createSalaryStructureModule } from '../modules/salary-structure/salary-structure.module';
@@ -69,6 +72,9 @@ import { createSimulationsModule } from '../modules/simulations/simulations.modu
 import { createReportsModule } from '../modules/reports/reports.module';
 import { createPlatformReportsModule } from '../modules/reports/platform-reports.module';
 import { createPlatformAiRoutes } from '../modules/ai-assistant/presentation/routes/platform-ai.routes';
+import { createCompanyChatRoutes } from '../modules/ai-assistant/presentation/routes/company-chat.routes';
+import { createAdministrativeParameterRoutes } from '../modules/legal-rules/presentation/routes/administrative-parameters.routes';
+import { SequelizeAdministrativeParameters } from '../modules/legal-rules/infrastructure/persistence/sequelize-administrative-parameters';
 import { createDocumentsModule } from '../modules/documents/documents.module';
 import { createSubscriptionsModule } from '../modules/subscriptions/subscriptions.module';
 
@@ -170,6 +176,7 @@ const payroll = createPayrollModule({
 export const payments = createPaymentsModule({
   requirePermission: authz.requirePermission,
   audit: tenancy.auditRecorder,
+  transactionalAudit: audit.transactionalActivityAudit,
 });
 export const payslips = createPayslipsModule({
   requirePermission: authz.requirePermission,
@@ -324,6 +331,12 @@ router.use('/contracts', authenticate, authz.tenantContext, contracts.routes);
 router.use('/organization', authenticate, authz.tenantContext, organization.routes);
 
 router.use('/leave', authenticate, authz.tenantContext, leave.routes);
+router.use('/disciplinary', authenticate, authz.tenantContext,
+  createDisciplinaryRoutes({ requirePermission: authz.requirePermission, audit: tenancy.auditRecorder }));
+router.use('/contract-cessations', authenticate, authz.tenantContext,
+  createCessationRoutes({ requirePermission: authz.requirePermission, audit: tenancy.auditRecorder }));
+router.use('/rent', authenticate, authz.tenantContext,
+  createRentRoutes({ requirePermission: authz.requirePermission, audit: audit.transactionalActivityAudit }));
 
 router.use('/attendance', authenticate, authz.tenantContext, attendance.routes);
 
@@ -353,6 +366,8 @@ router.use('/platform/reports', authenticate, authz.requirePlatformRole('SUPER_A
 router.use('/identity/admin', authenticate, authz.requirePlatformRole('SUPER_ADMIN'),
   createIdentityAdminRoutes(tenancy.auditRecorder, new SequelizePlatformRoleChecker()));
 router.use('/ai-assistant/admin', authenticate, authz.requirePlatformRole('SUPER_ADMIN'), createPlatformAiRoutes(tenancy.auditRecorder));
+router.use('/ai-assistant', authenticate, authz.tenantContext,
+  createCompanyChatRoutes({ requirePermission: authz.requirePermission, audit: tenancy.auditRecorder }));
 router.use('/reports', authenticate, authz.tenantContext, reports.routes);
 router.use('/simulations', authenticate, authz.tenantContext, simulations.routes);
 router.get('/platform/simulations/:companyId/overview', authenticate, authz.requirePlatformRole('SUPER_ADMIN'),
@@ -390,6 +405,8 @@ router.use('/subscriptions/internal', subscriptions.integrationRoutes);
 router.use('/subscriptions', authenticate, authz.tenantContext, subscriptions.routes);
 
 // Internal payroll resolver uses the integration token; platform management uses JWT + PLATFORM RBAC.
+router.use('/legal-rules/parameters', authenticate, authz.tenantContext,
+  createAdministrativeParameterRoutes(new SequelizeAdministrativeParameters(audit.transactionalActivityAudit), authz.requirePermission));
 router.use('/legal-rules', legalRules.integrationRoutes);
 router.use('/legal-rules', authenticate, legalRules.managementRoutes);
 

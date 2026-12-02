@@ -10,8 +10,20 @@ export class Money {
     return new Money(0n);
   }
 
+  static fromMicros(micros: bigint): Money {
+    return new Money(micros);
+  }
+
   static parse(value: string | number | bigint): Money {
     return new Money(decimalMicros(value));
+  }
+
+  static validateInput(value: string | number, field: string): void {
+    if (!/^(0|[1-9]\d{0,11})(?:\.\d{1,2})?$/.test(String(value)))
+      throw new PayrollEngineError(
+        `${field} must be between 0.00 and 999999999999.99 AOA with at most two decimal places.`,
+        'INVALID_MONEY',
+      );
   }
 
   add(other: Money): Money {

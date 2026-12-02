@@ -2,6 +2,7 @@ import {
   RecordStorePort,
   RecordStoreContext,
 } from '../../../../shared/application/ports/record-store.port';
+import type { PayrollDocument } from '../../../payroll/domain/payroll-document';
 export interface PayslipRecord {
   id: string;
   companyId: number;
@@ -62,6 +63,8 @@ export type PayslipReader<T> = {
   ): Promise<T[]>;
 };
 export interface PayslipSourcesPort {
+  document?(companyId: number, runId: string, resultId: string, employeeId: string,
+    context: RecordStoreContext): Promise<PayrollDocument>;
   results: PayslipReader<PayslipPayrollResult>;
   runs: PayslipReader<PayslipPayrollRun>;
   periods: PayslipReader<{ id: string; companyId: number; startDate: string; endDate: string }>;

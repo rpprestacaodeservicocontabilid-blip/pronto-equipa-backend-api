@@ -1,7 +1,6 @@
-import { BadRequestError, NotFoundError } from '../../../../shared/errors/app.error';
+import { NotFoundError } from '../../../../shared/errors/app.error';
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
 import { CompanyMemberRepository } from '../../domain/repositories/company-member.repository';
-import { CompanyAccessDirectoryPort } from '../ports/company-access-directory.port';
 
 export interface RemoveMemberInput {
   companyId: number;
@@ -21,7 +20,6 @@ export class RemoveMemberUseCase {
   constructor(
     private readonly memberRepository: CompanyMemberRepository,
     private readonly audit: AuditRecorderPort,
-    private readonly directory: CompanyAccessDirectoryPort,
   ) {}
 
   async execute(input: RemoveMemberInput) {
@@ -30,8 +28,6 @@ export class RemoveMemberUseCase {
     if (!member) {
       throw new NotFoundError('Company member');
     }
-
-    await this.guardLastAdmin(input.companyId, member.roleId);
 
     const before = member.toPrimitives();
 
@@ -55,17 +51,4 @@ export class RemoveMemberUseCase {
     return after;
   }
 
-  private async guardLastAdmin(companyId: number, currentRoleId: number): Promise<void> {
-    const adminRoleIds = await this.directory.administrativeRoleIds(companyId);
-
-    if (!adminRoleIds.includes(currentRoleId)) {
-      return;
-    }
-
-    const activeAdmins = await this.memberRepository.countActiveWithRole(companyId, adminRoleIds);
-
-    if (activeAdmins <= 1) {
-      throw new BadRequestError('Company must keep at least one active admin.');
-    }
-  }
 }

@@ -32,6 +32,9 @@ export type DocumentCollection =
   | 'documentExpiryAlert';
 export interface DocumentPersistencePort {
   collections: Record<DocumentCollection, RecordStorePort<DocumentRecord>>;
+  expirationWindows(companyId: number, transaction: RecordStoreContext): Promise<number[]>;
+  identificationValidityBatch(companyId: number, transaction: RecordStoreContext, after?: string):
+    Promise<Array<{ employeeId: string; entries: Array<{ type?: string; expiresOn?: string }> }>>;
   update(
     record: DocumentRecord,
     changes: Partial<DocumentRecord>,

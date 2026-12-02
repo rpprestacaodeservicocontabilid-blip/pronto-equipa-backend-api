@@ -9,7 +9,10 @@ import { MembershipReaderPort } from '../../../tenancy/application/ports/members
 import { randomUUID } from 'crypto';
 
 import { REPORT_CATALOG, REPORT_PERMISSION, ReportDefinition, requiresSalaryAccess, WORKSPACE_REPORT_FILTERS } from '../../domain/report-catalog';
-import { cents, money } from '../../../payroll/domain/payroll-result';
+import { cents, money, signedCents } from '../../../payroll/domain/payroll-result';
+import { businessDate } from '../../../../shared/utils/business-date';
+import { addCivilDays, remainingCivilDays } from '../../../contracts/domain/value-objects/contract-expiration';
+import { validateReportPeriod } from '../../domain/report-period-filters';
 
 const exportLifetime = 24 * 60 * 60 * 1000;
 const expiresAt = (row: ReportRecordView) => new Date(new Date(row.createdAt).getTime() + exportLifetime);
@@ -46,7 +49,7 @@ export class ReportsApplicationService {
     const report = this.definition(code);
     return {
       code,
-      filters: ['from', 'to', 'employeeId', 'departmentId', 'status', 'limit'],
+      filters: ['from', 'to', 'employeeId', 'departmentId', 'status', 'limit', ...(code === 'RPT-CTR-002' ? ['days'] : [])],
       maxRows: 5000,
       defaultRows: 1000,
       sensitive: report.sensitive === true,
@@ -77,6 +80,13 @@ export class ReportsApplicationService {
   }
   async execute(companyId: number, actorUserId: number, code: string, filters: ReportFilters) {
     const definition = this.definition(code);
+    validateReportPeriod(filters, definition);
+    if (code === 'RPT-CTR-002') {
+      const from = filters.from ?? businessDate();
+      const days = filters.days ?? 30;
+      const end = addCivilDays(from, Math.min(days, remainingCivilDays(from, '9999-12-31')));
+      filters = { ...filters, from, days, to: filters.to && filters.to < end ? filters.to : end };
+    }
     const data = await this.sources.readSource(companyId, definition, filters);
     const id = randomUUID();
     const createdAt = new Date().toISOString();
@@ -153,7 +163,8 @@ export class ReportsApplicationService {
       after: { code: row.code },
     });
     const data = Array.isArray(row.payload.data) ? this.projectStoredRows(row.payload.data as ReportDataRow[]) : [];
-    return { id: row.id, code: row.code, status: row.status, ...row.payload, data };
+    const filters = row.payload.filters as ReportFilters | undefined;
+    return { id: row.id, code: row.code, status: row.status, ...row.payload, data, filters };
   }
   async createExport(
     companyId: number,
@@ -163,14 +174,14 @@ export class ReportsApplicationService {
     filters: ReportFilters,
   ) {
     const result = await this.execute(companyId, actorUserId, code, filters);
-    return this.renderExport(companyId, actorUserId, code, format, result.id, result.data);
+    return this.renderExport(companyId, actorUserId, code, format, result.id, result.data, result.filters);
   }
   async exportExecution(companyId: number, actorUserId: number, id: string, format: 'CSV' | 'XLSX' | 'PDF') {
     const result = await this.getExecution(companyId, actorUserId, id);
-    return this.renderExport(companyId, actorUserId, String(result.code), format, id, result.data);
+    return this.renderExport(companyId, actorUserId, String(result.code), format, id, result.data, result.filters);
   }
   private async renderExport(companyId: number, actorUserId: number, code: string,
-    format: 'CSV' | 'XLSX' | 'PDF', executionId: string, rows: ReportDataRow[]) {
+    format: 'CSV' | 'XLSX' | 'PDF', executionId: string, rows: ReportDataRow[], filters: ReportFilters = {}) {
     const keys = rows.length ? Object.keys(rows[0]) : [];
     const table = [
       keys,
@@ -180,12 +191,8 @@ export class ReportsApplicationService {
         ),
       ),
     ];
-    const content =
-      format === 'PDF'
-        ? this.renderer.pdf(keys.length ? table : [['No records']])
-        : format === 'XLSX'
-          ? this.renderer.xlsx(table)
-          : Buffer.from(this.toCsv(rows));
+    const content = format === 'CSV' ? Buffer.from(this.toCsv(rows))
+      : await this.renderInternalTable(companyId, code, format, filters, rows, table);
     const filename = `${code.toLowerCase()}-${new Date().toISOString().slice(0, 10)}.${format.toLowerCase()}`;
     const createdAt = new Date();
     const row = await this.recordCreate(companyId, {
@@ -216,6 +223,33 @@ export class ReportsApplicationService {
     });
     return { id: row.id, filename, rowCount: rows.length, status: 'READY', expiresAt: expiresAt(row) };
   }
+
+  private async renderInternalTable(companyId: number, code: string, format: 'PDF' | 'XLSX',
+    filters: ReportFilters, rows: ReportDataRow[], table: string[][]) {
+    const company = await this.sources.companyName?.(companyId) ?? String(companyId);
+    const currencies = [...new Set(rows.flatMap(row => typeof row.currency === 'string' ? [row.currency] : []))];
+    const moneyFields = ['grossAmount', 'netAmount', 'deductionsAmount', 'employerCostsAmount', 'irt',
+      'employeeInss', 'employerInss', 'amount', 'principalAmount'];
+    const totals = currencies.flatMap(currency => {
+      const entries = rows.filter(row => row.currency === currency);
+      return moneyFields.flatMap(field => entries.every(row => /^-?(0|[1-9]\d{0,15})(\.\d{1,2})?$/.test(String(row[field] ?? '')))
+        ? [[`Total ${field} (${currency})`, money(entries.reduce((sum, row) => sum + signedCents(String(row[field])), 0n))]]
+        : []);
+    });
+    if (code === 'RPT-HR-002') {
+      for (const [field, label] of [['total', 'Trabalhadores'], ['active', 'Activos']])
+        totals.push([label, String(rows.reduce((sum, row) => sum + Number(row[field]), 0))]);
+    }
+    const otherFilters = Object.entries(filters).filter(([field]) => field !== 'from' && field !== 'to')
+      .map(([name, value]) => `${name} = ${value}`).join(' • ');
+    const units = [currencies.join(', '), code === 'RPT-CTR-002' || rows.some(row => 'requestedDays' in row) ? 'dias' : '',
+      'contagem de registos'].filter(Boolean).join(' • ');
+    const annotated = [[`Relatório interno • ${this.definition(code).name}`], ['Empresa', company],
+      ['Período', `${filters.from ?? 'sem limite inicial'} a ${filters.to ?? 'sem limite final'}`],
+      ['Filtros', otherFilters || 'sem filtros adicionais'], ['Unidades', units],
+      ['Registos apresentados', String(rows.length)], ...totals, [], ...(rows.length ? table : [['Sem registos']])];
+    return format === 'PDF' ? this.renderer.pdf(annotated) : this.renderer.xlsx(annotated);
+  }
   async downloadExport(companyId: number, actorUserId: number, id: string) {
     const row = await this.recordFindOne(companyId, {
       where: { id, companyId, ownerUserId: actorUserId, recordType: 'EXPORT', status: 'READY' },
@@ -244,31 +278,43 @@ export class ReportsApplicationService {
     return this.dashboard(companyId, filters, this.canRead(grants, this.definition('RPT-PAY-002')));
   }
   async dashboard(companyId: number, filters: ReportFilters, includePayroll = true) {
-    const { active, employees, payroll } = await this.sources.dashboardData(companyId, filters, includePayroll);
-    const totals = payroll.map(row => ({
-      grossAmount: money(cents(String(row.grossAmount ?? '0'))),
-      netAmount: money(cents(String(row.netAmount ?? '0'))),
-      employerCostsAmount: money(cents(String(row.employerCostsAmount ?? '0'))),
-      personnelCost: money(cents(String(row.grossAmount ?? '0')) + cents(String(row.employerCostsAmount ?? '0'))),
-      currency: String(row.currency || 'AOA'),
-      closedResults: Number(row.resultCount ?? 1),
-    }));
+    const { active, employees, payroll, workforce, attendance, workspacePayroll } =
+      await this.sources.dashboardData(companyId, filters, includePayroll);
+    const amount = (value: unknown) => value == null || value === '' ? null : cents(String(value));
+    const totals = payroll.map(row => {
+      const gross = amount(row.grossAmount);
+      const net = amount(row.netAmount);
+      const employerCosts = amount(row.employerCostsAmount);
+      return {
+        grossAmount: gross === null ? null : money(gross),
+        netAmount: net === null ? null : money(net),
+        employerCostsAmount: employerCosts === null ? null : money(employerCosts),
+        personnelCost: gross === null || employerCosts === null ? null : money(gross + employerCosts),
+        currency: String(row.currency || 'AOA'),
+        closedResults: Number(row.resultCount ?? 1),
+      };
+    });
     const legacy = totals.find(row => row.currency === 'AOA') ?? totals[0];
+    const payrollStatus = !includePayroll ? 'RESTRICTED' : !legacy ? 'NO_CLOSED_RESULTS'
+      : totals.some(row => row.netAmount === null || row.personnelCost === null) ? 'INCOMPLETE' : 'CALCULATED';
     return {
       asOf: new Date().toISOString(),
       currency: 'AOA',
-      workforce: { active, total: employees },
-      payroll: includePayroll ? {
-        grossAmount: Number(legacy?.grossAmount ?? 0),
-        netAmount: Number(legacy?.netAmount ?? 0),
-        employerCostsAmount: Number(legacy?.employerCostsAmount ?? 0),
-        currency: legacy?.currency ?? 'AOA',
-        closedResults: legacy?.closedResults ?? 0,
+      workforce: workforce ?? { active, total: employees },
+      attendance,
+      workspacePayroll: includePayroll ? workspacePayroll ?? null : null,
+      payrollStatus,
+      payroll: includePayroll && legacy ? {
+        grossAmount: legacy.grossAmount === null ? null : Number(legacy.grossAmount),
+        netAmount: legacy.netAmount === null ? null : Number(legacy.netAmount),
+        employerCostsAmount: legacy.employerCostsAmount === null ? null : Number(legacy.employerCostsAmount),
+        currency: legacy.currency,
+        closedResults: legacy.closedResults,
       } : null,
       payrollByCurrency: includePayroll ? totals : [],
       formulas: {
         personnelCost: 'grossAmount + employerCostsAmount',
-        source: 'closed payroll results only',
+        source: 'resultados fechados do mês activo mais recente',
       },
     };
   }
@@ -278,6 +324,7 @@ export class ReportsApplicationService {
     input: { name: string; code: string; fields: string[]; filters?: Record<string, unknown> },
   ) {
     const definition = this.definition(input.code);
+    validateReportPeriod((input.filters ?? {}) as ReportFilters, definition);
     const allowed = this.allowedFields(definition);
     if (!input.fields.length || input.fields.some((field) => !allowed.includes(field)))
       throw Object.assign(new Error('O relatório contém campos não permitidos.'), {
@@ -367,6 +414,7 @@ export class ReportsApplicationService {
     },
   ) {
     const definition = this.definition(input.code);
+    validateReportPeriod((input.filters ?? {}) as ReportFilters, definition);
     if (!/^(\S+\s+){4}\S+$/.test(input.cron))
       throw Object.assign(new Error('Expressão cron inválida.'), { statusCode: 400 });
     try {
@@ -457,6 +505,9 @@ export class ReportsApplicationService {
     return this.store.transaction(companyId, fn);
   }
   private allowedFields(report: ReportDefinition): string[] {
+    if (report.code === 'RPT-HR-002') return ['departmentId', 'total', 'active'];
+    if (report.code === 'RPT-ATT-004') return ['employeeId', 'periodStart', 'periodEnd', 'status'];
+    if (report.code === 'RPT-CTR-002') return ['employeeId', 'contractNumber', 'typeCode', 'status', 'startDate', 'endDate', 'daysRemaining'];
     const fields: Record<string, string[]> = {
       employees: [
         'employeeNumber',

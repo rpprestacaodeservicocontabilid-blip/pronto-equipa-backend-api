@@ -22,9 +22,15 @@ export type RunStatus =
   | 'APPROVED'
   | 'REJECTED'
   | 'CLOSED'
+  | 'ANNULLED'
   | 'CANCELLED';
 
 export class PayrollPeriod {
+  static isFullMonth(startDate: string, endDate: string): boolean {
+    return startDate.endsWith('-01') && startDate.slice(0, 7) === endDate.slice(0, 7) &&
+      new Date(Date.parse(`${endDate}T00:00:00Z`) + 86400000).getUTCDate() === 1;
+  }
+
   static validate(startDate: string, endDate: string, paymentDate: string): void {
     for (const value of [startDate, endDate, paymentDate]) {
       const date = new Date(`${value}T00:00:00Z`);

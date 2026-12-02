@@ -16,7 +16,7 @@ export class UpdateEmployeeUseCase {
     changes: Partial<
       Pick<
         EmployeeEntity,
-        'firstName' | 'lastName' | 'dateOfBirth' | 'nationality' | 'email' | 'phone'
+        'firstName' | 'lastName' | 'dateOfBirth' | 'nationality' | 'email' | 'phone' | 'normalAbsenceDayMinutes'
       >
     >;
   }) {

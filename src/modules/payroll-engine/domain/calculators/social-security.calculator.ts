@@ -16,8 +16,8 @@ export class SocialSecurityCalculator {
     let base = sumMoney(eligible.map((line) => line.amount));
     if (rules.minimumBase) base = base.max(Money.parse(rules.minimumBase));
     if (rules.maximumBase) base = base.min(Money.parse(rules.maximumBase));
-    const employee = base.multiplyRate(rules.employeeRate).round(rounding);
-    const employer = base.multiplyRate(rules.employerRate).round(rounding);
+    const employee = base.multiplyRate(rules.employeeRate).round('DOWN');
+    const employer = base.multiplyRate(rules.employerRate).round('DOWN');
     return { base: base.round(rounding), employee, employer };
   }
 }

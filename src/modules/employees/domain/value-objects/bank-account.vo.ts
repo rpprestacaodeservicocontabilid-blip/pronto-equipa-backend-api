@@ -1,3 +1,5 @@
+import { isAngolanIban, normalizeIban } from '../../../../shared/utils/angolan-iban';
+
 export class BankAccount {
   readonly bankName: string;
   readonly accountName: string;
@@ -13,11 +15,9 @@ export class BankAccount {
     this.bankName = this.required(input.bankName, 'Bank name', 120);
     this.accountName = this.required(input.accountName, 'Account name', 150);
     this.accountNumber = this.required(input.accountNumber, 'Account number', 50);
-    this.iban = input.iban
-      ? this.required(input.iban, 'IBAN', 34).replace(/\s/g, '').toUpperCase()
-      : null;
-    if (this.iban && !/^[A-Z]{2}[0-9A-Z]{13,32}$/.test(this.iban)) {
-      throw new Error('IBAN format is invalid.');
+    this.iban = input.iban == null ? null : normalizeIban(input.iban);
+    if (this.iban !== null && !isAngolanIban(this.iban)) {
+      throw new Error('IBAN must contain AO followed by 23 digits.');
     }
   }
 

@@ -30,7 +30,23 @@ describe('Loan money and repayment plans', () => {
         0n,
       ),
     ).toBe(10001n);
-    expect(plan[2].principalDue).toBe('33.35');
+    expect(plan.map(({ principalDue }) => principalDue)).toEqual(['33.34', '33.34', '33.33']);
+  });
+
+  it('uses the number of months needed to repay a fixed installment plan', () => {
+    const input = {
+      principal: '100.00', currency: 'AOA', installmentCount: 1,
+      firstDueDate: '2026-11-01', frequency: 'MONTHLY' as const, annualInterestBps: 0,
+    };
+    const generator = new RepaymentPlanGenerator();
+    const plan = generator.generate({ ...input, fixedInstallmentAmount: '30.00' });
+    expect(plan.map(({ dueDate }) => dueDate)).toEqual([
+      '2026-11-01', '2026-12-01', '2027-01-01', '2027-02-01',
+    ]);
+    expect(plan.map(({ principalDue }) => principalDue)).toEqual(['30.00', '30.00', '30.00', '10.00']);
+    expect(() => generator.generate({ ...input, fixedInstallmentAmount: '0.01' })).toThrow(/240/);
+    expect(() => generator.generate({ ...input, frequency: 'WEEKLY', fixedInstallmentAmount: '30.00' }))
+      .toThrow(/mensal/);
   });
 
   it('calculates interest only when explicitly supplied', () => {

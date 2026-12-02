@@ -1,7 +1,7 @@
 import { CompanyAccessDirectoryPort } from '../ports/company-access-directory.port';
 import { ConflictError } from '../../../../shared/errors/app.error';
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
-import { Company } from '../../domain/entities/company';
+import { Company, CompanyProfile } from '../../domain/entities/company';
 import { CompanyMember } from '../../domain/entities/company-member';
 import { CompanyRepository } from '../../domain/repositories/company.repository';
 import { CompanyMemberRepository } from '../../domain/repositories/company-member.repository';
@@ -17,6 +17,8 @@ export interface CreateCompanyInput {
   phone?: string | null;
   timezone?: string;
   locale?: string;
+  profile?: CompanyProfile;
+  isDemo?: boolean;
   /** Papel (role global ou da empresa) atribuído ao criador. */
   adminRoleId?: number;
   ipAddress?: string | null;
@@ -51,6 +53,8 @@ export class CreateCompanyUseCase {
       phone: input.phone,
       timezone: input.timezone,
       locale: input.locale,
+      profile: input.profile,
+      isDemo: input.isDemo,
     });
 
     const saved = await this.companyRepository.save(company);

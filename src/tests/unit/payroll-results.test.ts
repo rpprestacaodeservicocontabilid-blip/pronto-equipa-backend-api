@@ -1,5 +1,6 @@
 import { hash, validateCalculation } from '../../modules/payroll/domain/payroll-result';
 import { randomUUID } from 'crypto';
+import { payrollPdf } from '../../modules/payroll/infrastructure/payroll-export';
 describe('Payroll calculation evidence', () => {
   const result = {
     employeeId: randomUUID(),
@@ -29,5 +30,13 @@ describe('Payroll calculation evidence', () => {
   });
   test('snapshot hashes are stable across object key order', () => {
     expect(hash({ b: '2', a: { y: 2, x: 1 } })).toBe(hash({ a: { x: 1, y: 2 }, b: '2' }));
+  });
+  test('fits all workers and signed amounts on a single payroll PDF page', () => {
+    const rows = [['Trabalhador', 'Natal', 'IRT', 'Pago', 'Saldo'],
+      ...Array.from({ length: 140 }, (_, index) => [`Trabalhador ${index}`, '6000.00', '-12500.00', '0.00', '18500.00'])];
+    const fit = payrollPdf(rows, { fitToOnePage: true }).toString('latin1');
+    expect(fit).toMatch(/\/Count 1\b/);
+    expect(payrollPdf(rows).toString('latin1')).toMatch(/\/Count 4\b/);
+    for (const row of rows) expect(fit).toContain(`(${row.join(' | ')}) Tj`);
   });
 });

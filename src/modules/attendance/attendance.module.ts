@@ -4,6 +4,7 @@ import { ManageAttendanceUseCase } from './application/use-cases/manage-attendan
 import { SequelizeAttendanceRepository } from './infrastructure/persistence/repositories/sequelize-attendance.repository';
 import { AttendanceController } from './presentation/controllers/attendance.controller';
 import { createAttendanceRoutes } from './presentation/routes/attendance.routes';
+import { createAbsenceRoutes } from './presentation/routes/absence.routes';
 
 type Middleware = (
   req: import('express').Request,
@@ -20,5 +21,7 @@ export const createAttendanceModule = (options: AttendanceModuleOptions): { rout
   const repository = new SequelizeAttendanceRepository();
   const useCase = new ManageAttendanceUseCase(repository, options.audit);
   const controller = new AttendanceController(useCase);
-  return { routes: createAttendanceRoutes(controller, options.requirePermission) };
+  const routes = createAttendanceRoutes(controller, options.requirePermission);
+  routes.use('/absences', createAbsenceRoutes(options.requirePermission, options.audit));
+  return { routes };
 };

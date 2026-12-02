@@ -1,5 +1,6 @@
 import { EmployeeEntity } from '../entities/employee.entity';
 import { EmployeeStatusValue } from '../value-objects/employee-status.vo';
+import type { EmployeeStructure } from '../value-objects/employee-structure';
 
 export interface EmployeeListQuery {
   page: number;
@@ -10,9 +11,10 @@ export interface EmployeeListQuery {
   admittedTo?: string;
   departmentId?: number;
   sort?: 'name' | 'admission-desc';
+  archive?: 'active' | 'archived' | 'all';
 }
 
-export interface EmployeeProfessionalHistory {
+export interface EmployeeProfessionalHistory extends EmployeeStructure {
   id: number;
   companyId: number;
   employeeId: string;
@@ -23,6 +25,19 @@ export interface EmployeeProfessionalHistory {
   effectiveTo: Date | null;
   reason: string | null;
   createdAt: Date;
+  baseSalary?: string | null;
+}
+
+export interface EmployeeProfessionalChange extends EmployeeStructure {
+  companyId: number;
+  employeeId: string;
+  actorUserId: number;
+  departmentId?: number | null;
+  jobTitle?: string | null;
+  jobCategory?: string | null;
+  baseSalary?: string | null;
+  effectiveFrom: Date;
+  reason: string;
 }
 
 export interface EmployeeStatusHistory {
@@ -64,7 +79,7 @@ export interface EmployeeRepository {
     changes: Partial<
       Pick<
         EmployeeEntity,
-        'firstName' | 'lastName' | 'dateOfBirth' | 'nationality' | 'email' | 'phone'
+        'firstName' | 'lastName' | 'dateOfBirth' | 'nationality' | 'email' | 'phone' | 'normalAbsenceDayMinutes'
       >
     >,
     actorUserId: number,
@@ -79,16 +94,7 @@ export interface EmployeeRepository {
     operation?: 'status' | 'termination' | 'rehire';
     terminationReason?: string;
   }): Promise<EmployeeEntity | null>;
-  transfer(input: {
-    companyId: number;
-    employeeId: string;
-    departmentId: number | null;
-    jobTitle: string | null;
-    jobCategory: string | null;
-    effectiveFrom: Date;
-    reason: string;
-    actorUserId: number;
-  }): Promise<EmployeeProfessionalHistory | null>;
+  transfer(input: EmployeeProfessionalChange): Promise<EmployeeProfessionalHistory | null>;
   listHistory(
     companyId: number,
     employeeId: string,

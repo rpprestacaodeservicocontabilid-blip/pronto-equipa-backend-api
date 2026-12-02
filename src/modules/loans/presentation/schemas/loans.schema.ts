@@ -17,7 +17,9 @@ const amount = z.string().regex(/^(0|[1-9]\d*)(\.\d{1,2})?$/);
 const page = z.coerce.number().int().min(1).default(1);
 const limit = z.coerce.number().int().min(1).max(100).default(20);
 const idempotencyKey = z.string().trim().min(1).max(200);
-const frequency = z.enum(['MONTHLY', 'BIWEEKLY', 'WEEKLY']);
+const frequency = z.literal('MONTHLY').default('MONTHLY');
+const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+const firstDueDate = z.union([dateOnly, month.transform(value => `${value}-01`)]);
 
 export const loanIdSchema = z.string().uuid();
 export const listApplicationsSchema = z.object({
@@ -34,9 +36,10 @@ export const createApplicationSchema = z.object({
     .string()
     .length(3)
     .transform((value) => value.toUpperCase()),
-  installmentCount: z.number().int().min(1).max(120),
+  installmentCount: z.number().int().min(1).max(240),
+  fixedInstallmentAmount: amount.nullable().optional(),
   frequency,
-  firstDueDate: dateOnly,
+  firstDueDate,
   annualInterestBps: z.number().int().min(0).max(100000).optional(),
   reason: z.string().trim().min(1).max(2000),
 });
@@ -65,11 +68,16 @@ export const repaymentSchema = z.object({
   source: z.string().trim().min(1).max(40),
   externalReference: z.string().trim().min(1).max(200),
   idempotencyKey,
+  installmentId: loanIdSchema.optional(),
+  payrollMonth: month.optional(),
+  reason: z.string().trim().min(1).max(500).optional(),
 });
-export const reversalSchema = z.object({ reversalReference: z.string().trim().min(1).max(200) });
+export const reversalSchema = z.object({
+  reversalReference: z.string().trim().min(1).max(200), reason: z.string().trim().min(1).max(500),
+});
 export const deductionRequestSchema = z.object({ idempotencyKey });
 export const deductionConfirmationSchema = z.object({
-  payrollRunId: z.string().trim().min(1).max(150),
+  payrollRunId: loanIdSchema,
   confirmedAmount: amount,
   idempotencyKey,
 });
@@ -80,18 +88,21 @@ export const listDeductionsSchema = z.object({
   status: z.string().trim().min(1).max(20).optional(),
 });
 export const renegotiationSchema = z.object({
-  installmentCount: z.number().int().min(1).max(120),
-  firstDueDate: dateOnly,
+  installmentCount: z.number().int().min(1).max(240),
+  firstDueDate,
   frequency,
   reason: z.string().trim().min(1).max(2000),
 });
 export const renegotiationDecisionSchema = z.object({ decision: z.enum(['APPROVED', 'REJECTED']) });
-export const loanStatusActionSchema = z.object({ action: z.enum(['SUSPEND', 'RESUME']) });
+export const loanStatusActionSchema = z.object({ action: z.enum(['CANCEL', 'RESUME']),
+  reason: z.string().trim().min(1).max(500).optional() });
+export const installmentStatusSchema = z.object({ action: z.enum(['SUSPEND', 'RESUME']),
+  reason: z.string().trim().min(1).max(500) });
 export const policySchema = z.object({
   code: z.string().trim().min(1).max(50),
   effectiveFrom: dateOnly,
   maxAmount: amount,
-  maxInstallments: z.number().int().min(1).max(120),
+  maxInstallments: z.number().int().min(1).max(240),
   maxActiveLoans: z.number().int().min(1).max(100),
   allowedTypes: z.array(z.enum(['LOAN', 'SALARY_ADVANCE', 'EXTRAORDINARY_ADVANCE'])).min(1),
   interestAllowed: z.boolean(),
@@ -105,8 +116,9 @@ export const simulationSchema = z.object({
     .string()
     .length(3)
     .transform((value) => value.toUpperCase()),
-  installmentCount: z.number().int().min(1).max(120),
-  firstDueDate: dateOnly,
+  installmentCount: z.number().int().min(1).max(240),
+  fixedInstallmentAmount: amount.nullable().optional(),
+  firstDueDate,
   frequency,
   annualInterestBps: z.number().int().min(0).max(100000).optional(),
 });

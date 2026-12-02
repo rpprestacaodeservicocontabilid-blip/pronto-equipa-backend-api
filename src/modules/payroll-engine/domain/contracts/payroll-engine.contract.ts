@@ -1,3 +1,6 @@
+import type { PayrollAbsencePlan } from '../calculators/absence-deduction.calculator';
+import type { PayrollRegime } from '../rules/ao-2026';
+
 export const PAYROLL_ENGINE_VERSION = '1.0.1';
 
 export type RoundingMode = 'HALF_UP' | 'HALF_EVEN' | 'DOWN' | 'UP';
@@ -25,9 +28,26 @@ export interface PayrollEngineInput {
       frequency?: 'MONTHLY' | 'WEEKLY' | 'BIWEEKLY' | 'ANNUAL' | 'ONE_TIME';
       taxable?: boolean;
       contributory?: boolean;
+      evidence?: string;
     }>;
   }>;
+  christmas?: { id: string; code: string; amount: string };
+  fullMonth?: true;
+  regime?: PayrollRegime;
+  simulation?: true;
+  baseReference?: string;
+  monthlyOpening?: {
+    runIds: string[];
+    earnings: Array<{ code: string; amount: string }>;
+    inssEmployee: string;
+    inssEmployer: string;
+    irt: string;
+    otherDeductions: string;
+    lineCount?: number;
+    lineIds?: string[];
+  };
   attendance?: {
+    absencePlan?: PayrollAbsencePlan;
     absences?: Array<{
       code: string;
       amount: string;
@@ -58,6 +78,7 @@ export interface PayrollEngineInput {
     sourceReference: string;
     authorized: boolean;
     category: string;
+    exact?: boolean;
   }>;
   leave?: Array<{
     code: string;
@@ -71,6 +92,7 @@ export interface PayrollEngineInput {
 }
 
 export interface PayrollLegalRuleSet {
+  payrollProfile?: 'ao-2026-trunc-rubrics-v7';
   ruleSetId: string;
   version: string;
   status: 'PUBLISHED';
@@ -99,7 +121,7 @@ export interface PayrollLegalRuleSet {
     includedComponentCodes?: string[];
     excludedComponentCodes?: string[];
     exemptionAmount?: string;
-    brackets: Array<{ from: string; to?: string | null; rate: string; deduction?: string }>;
+    brackets: Array<{ from: string; to?: string | null; rate: string; deduction?: string; fixedAmount?: string; excessFrom?: string }>;
     calculation: 'PROGRESSIVE' | 'MARGINAL';
     socialSecurityDeductible?: boolean;
   };
@@ -144,6 +166,10 @@ export interface PayrollEngineResult {
   netAmount: string;
   employerCostsAmount: string;
   totalEmployerCost: string;
+  simulation?: true;
+  monthly?: { regime: PayrollRegime; opening?: PayrollEngineInput['monthlyOpening'];
+    gross: string; inssBase: string; irtSubject: string; irtBase: string; inssEmployee: string;
+    inssEmployer: string; irt: string; deductionLimit: string; otherDeductions: string; lineCount: number; lineIds: string[] };
   currency: 'AOA';
   lines: PayrollCalculationLine[];
   issues: CalculationIssue[];

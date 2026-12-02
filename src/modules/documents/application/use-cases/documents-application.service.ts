@@ -8,7 +8,8 @@ import { createHash, randomUUID } from 'crypto';
 
 import { AuditRecorderPort } from '../../../audit/application/ports/audit-recorder.port';
 import { DocumentUploadPort, DocumentScannerPort } from '../ports/document.ports';
-import { DOCUMENT_CATEGORIES } from '../../domain/document.types';
+import { DOCUMENT_CATEGORIES, DOCUMENT_LINK_SECONDS, MAX_DOCUMENT_FILE_BYTES } from '../../domain/document.types';
+import { classifyValidity, validityDate, validityWindow } from '../../domain/document-validity';
 
 const fail = (message: string, statusCode = 400) =>
   Object.assign(new Error(message), { statusCode });
@@ -29,6 +30,12 @@ const safeName = (name: string) =>
     .replace(/[\\/\0-\x1f\x7f]/g, '_')
     .trim()
     .slice(0, 240) || 'document';
+const currentDocumentStatuses = ['ACTIVE', 'ARCHIVED', 'EXPIRED', 'SCANNING', 'PENDING_VALIDATION'];
+const fileSizeLimit = () => {
+  const configured = Number(process.env.DOCUMENTS_MAX_FILE_BYTES);
+  return Number.isSafeInteger(configured) && configured > 0
+    ? Math.min(configured, MAX_DOCUMENT_FILE_BYTES) : MAX_DOCUMENT_FILE_BYTES;
+};
 
 export class DocumentsApplicationService {
   private enqueue?: (
@@ -65,10 +72,12 @@ export class DocumentsApplicationService {
     model: RecordStorePort<Row>,
     id: string,
     transaction?: RecordStoreContext,
+    forUpdate = false,
   ) {
     const row = await model.findOne({
       where: { companyId, id },
       ...(transaction ? { transaction } : {}),
+      forUpdate,
     });
     if (!row) throw fail('Documento não encontrado.', 404);
     return row;
@@ -135,12 +144,17 @@ export class DocumentsApplicationService {
       checksumSha256?: string;
       idempotencyKey: string;
       documentId?: string;
+      expiresAt?: string | null;
+      previousVersionId?: string;
     },
   ) {
     const name = safeName(input.name),
       mimeType = input.mimeType.toLowerCase(),
       size = Number(input.sizeBytes),
-      max = Number(process.env.DOCUMENTS_MAX_FILE_BYTES || 104857600);
+      max = fileSizeLimit(),
+      expiresAt = validityDate(input.expiresAt);
+    if (input.expiresAt != null && !expiresAt) throw fail('Data de validade inválida.');
+    if (input.previousVersionId && !input.documentId) throw fail('A versão anterior requer um documento.');
     if (!mimeExt[mimeType]) throw fail('Tipo de ficheiro não permitido.');
     if (!Number.isSafeInteger(size) || size < 1 || size > max)
       throw fail(`O ficheiro deve ter entre 1 byte e ${max} bytes.`);
@@ -154,6 +168,8 @@ export class DocumentsApplicationService {
       categoryCode: input.categoryCode || null,
       confidentiality: input.confidentiality || 'RESTRICTED',
       checksumSha256: input.checksumSha256 || null,
+      ...(input.expiresAt !== undefined ? { expiresAt } : {}),
+      ...(input.previousVersionId ? { previousVersionId: input.previousVersionId } : {}),
     };
     const requestHash = digest(input.documentId ? { ...fingerprint, documentId: input.documentId } : fingerprint);
     const existing = await this.tenant(companyId, async (tx) =>
@@ -197,10 +213,19 @@ export class DocumentsApplicationService {
             forUpdate: true,
           })
         : null;
-      if (input.documentId && (!prior || prior.status !== 'ACTIVE'))
+      if (input.documentId && (!prior || !['ACTIVE', 'EXPIRED'].includes(prior.status) || !prior.data.currentVersionId))
         throw fail('Documento inexistente ou indisponível para nova versão.', 404);
+      if (input.previousVersionId && input.previousVersionId !== prior?.data.currentVersionId)
+        throw fail('A versão indicada já não é a versão actual.', 409);
       if (prior?.data.pendingVersionId && prior.data.pendingVersionId !== prior.data.currentVersionId)
         throw fail('Já existe uma versão em processamento.', 409);
+      if (prior?.data.expiresAt) {
+        const current = await this.one(companyId, this.persistence.collections.documentVersion,
+          prior.data.currentVersionId, tx, true);
+        if (current.data.expiresAt === undefined)
+          await this.persistence.update(current, { data: { ...current.data, expiresAt: validityDate(prior.data.expiresAt) } },
+            { transaction: tx });
+      }
       const usage = await this.usage(companyId, tx);
       const u = usage.data;
       if (Number(u.usedBytes || 0) + Number(u.reservedBytes || 0) + size > Number(u.quotaBytes))
@@ -265,6 +290,8 @@ export class DocumentsApplicationService {
             sizeBytes: size,
             createdBy: actor,
             checksumSha256: input.checksumSha256 || null,
+            expiresAt,
+            previousVersionId: prior?.data.currentVersionId ?? null,
           },
         },
         tx,
@@ -281,6 +308,7 @@ export class DocumentsApplicationService {
         sizeBytes: size,
         mimeType,
         partSizeBytes,
+        immutable: true,
       });
       const data = {
         ...allocation,
@@ -364,6 +392,7 @@ export class DocumentsApplicationService {
         categoryCode?: string;
         confidentiality?: string;
         checksumSha256?: string;
+        expiresAt?: string | null;
       }>;
     },
   ) {
@@ -526,7 +555,7 @@ export class DocumentsApplicationService {
       s.multipartUploadId || undefined,
       parts,
     );
-    if (head.sizeBytes !== Number(s.expectedSizeBytes)) {
+    if (head.sizeBytes < 1 || head.sizeBytes > MAX_DOCUMENT_FILE_BYTES || head.sizeBytes !== Number(s.expectedSizeBytes)) {
       await this.quarantineUpload(companyId, session, 'SIZE_MISMATCH');
       throw fail('O tamanho carregado não corresponde ao declarado.', 422);
     }
@@ -563,7 +592,7 @@ export class DocumentsApplicationService {
       magic = this.detectMime(bytes),
       scan = await this.scanner.scan(bytes);
     if (
-      bytes.length !== Number(s.expectedSizeBytes) ||
+      bytes.length < 1 || bytes.length > MAX_DOCUMENT_FILE_BYTES || bytes.length !== Number(s.expectedSizeBytes) ||
       magic !== s.mimeType ||
       scan !== 'CLEAN' ||
       (s.checksumSha256 && s.checksumSha256 !== sha)
@@ -584,8 +613,8 @@ export class DocumentsApplicationService {
     const version = await this.tenant(companyId, (tx) =>
       this.one(companyId, this.persistence.collections.documentVersion, s.versionId, tx),
     );
-    const stableKey = `tenants/${companyId}/documents/${s.documentId}/versions/${version.version}/original`;
-    await this.storage.promoteObject(s.storageKey, stableKey);
+    const stableKey = `${companyId}/documents/${s.documentId}/versions/${version.id}/original.${mimeExt[s.mimeType]}`;
+    await this.storage.promoteObject(s.storageKey, stableKey, { bytes, mimeType: s.mimeType });
     const policy = await this.tenant(
       companyId,
       async (tx) =>
@@ -598,12 +627,16 @@ export class DocumentsApplicationService {
     );
     const status = policy.requireValidation === false ? 'ACTIVE' : 'PENDING_VALIDATION';
     await this.tenant(companyId, async (tx) => {
+      const lockedSession = await this.one(companyId, this.persistence.collections.documentUploadSession, sessionId, tx, true);
+      if (!['SCANNING', 'PROCESSING'].includes(lockedSession.status)) return;
+      const doc = await this.one(companyId, this.persistence.collections.document, s.documentId, tx, true);
+      const currentVersion = await this.one(companyId, this.persistence.collections.documentVersion, version.id, tx, true);
       await this.persistence.update(
-        version,
+        currentVersion,
         {
           status,
           data: {
-            ...version.data,
+            ...currentVersion.data,
             storageKey: stableKey,
             sha256: sha,
             scannedAt: new Date().toISOString(),
@@ -613,21 +646,14 @@ export class DocumentsApplicationService {
         },
         { transaction: tx },
       );
-      const doc = await this.one(
-        companyId,
-        this.persistence.collections.document,
-        s.documentId,
-        tx,
-      );
       await this.persistence.update(
         doc,
         {
           status,
           data: {
             ...doc.data,
-            checksumSha256: sha,
             ...(status === 'ACTIVE'
-              ? { currentVersionId: version.id, pendingVersionId: null, mimeType: version.data.mimeType, sizeBytes: version.data.sizeBytes }
+              ? { ...this.currentVersionMetadata(currentVersion, sha), pendingVersionId: null }
               : { pendingVersionId: version.id }),
           },
         },
@@ -800,6 +826,7 @@ export class DocumentsApplicationService {
       status?: string;
       scope?: 'EMPLOYEE' | 'COMPANY';
       expiring?: 'true';
+      validity?: 'EXPIRED' | 'EXPIRING';
       employeeId?: string;
       categoryCode?: string;
       search?: string;
@@ -816,35 +843,65 @@ export class DocumentsApplicationService {
         where: { companyId, employeeId: filter.employeeId, status: 'ACTIVE' }, transaction: tx,
       }) : [];
       const documentIds = associations.flatMap(association => association.runId ? [association.runId] : []);
-      const now = new Date();
-      return this.persistence.collections.document.findAll({
+      const window = validityWindow(await this.persistence.expirationWindows(companyId, tx));
+      const validity = filter.validity ?? (filter.expiring ? 'EXPIRING' : undefined);
+      const matchingStatuses = filter.status
+        ? currentDocumentStatuses.filter(status => status === filter.status) : currentDocumentStatuses;
+      if (validity && !matchingStatuses.length) return [];
+      const results = await this.persistence.collections.document.findAll({
         where: {
           companyId,
-          ...(filter.status ? { status: filter.status } : {}),
+          ...(validity ? { status: { [Op.in]: matchingStatuses } } : filter.status ? { status: filter.status } : {}),
           ...(filter.employeeId ? {
             [Op.or]: [{ employeeId: filter.employeeId }, { id: { [Op.in]: documentIds } }],
           } : {}),
           ...(filter.categoryCode ? { 'data.categoryCode': filter.categoryCode } :
             scope ? { 'data.categoryCode': { [Op.in]: scope.map(category => category.key) } } : {}),
           ...(filter.search ? { 'data.name': { [Op.like]: '%' + filter.search + '%' } } : {}),
-          ...(filter.expiring ? { 'data.expiresAt': { [Op.gte]: now.toISOString(),
-            [Op.lte]: new Date(+now + 30 * 86400000).toISOString() } } : {}),
+          ...(validity ? { 'data.currentVersionId': { [Op.like]: '________-____-____-____-____________' } } : {}),
+          ...(validity === 'EXPIRING' ? { 'data.expiresAt': { [Op.gte]: window.today, [Op.lt]: window.before } } :
+            validity === 'EXPIRED' ? { 'data.expiresAt': { [Op.gte]: '0001-01-01', [Op.lt]: window.today } } : {}),
         },
         order: [['updatedAt', 'DESC']],
         limit: filter.limit,
         offset: (filter.page - 1) * filter.limit,
         transaction: tx,
       });
+      return results.map(row => this.present(row, window));
     });
-    return rows.map((r) => this.present(r));
+    return rows;
+  }
+  async identificationAlerts(companyId: number, filter: { page: number; limit: number; validity?: 'EXPIRED' | 'EXPIRING' }) {
+    return this.tenant(companyId, async tx => {
+      const window = validityWindow(await this.persistence.expirationWindows(companyId, tx));
+      const offset = (filter.page - 1) * filter.limit;
+      const items = [];
+      let after: string | undefined;
+      let matched = 0;
+      while (items.length < filter.limit) {
+        const profiles = await this.persistence.identificationValidityBatch(companyId, tx, after);
+        if (!profiles.length) break;
+        for (const profile of profiles) {
+          for (const entry of profile.entries) {
+            const status = classifyValidity(entry.expiresOn, window);
+            if (status.validity !== 'EXPIRED' && status.validity !== 'EXPIRING') continue;
+            if (filter.validity && filter.validity !== status.validity) continue;
+            if (matched++ >= offset && items.length < filter.limit)
+              items.push({ employeeId: profile.employeeId, type: entry.type, ...status });
+          }
+        }
+        after = profiles[profiles.length - 1].employeeId;
+      }
+      return { today: window.today, windowDays: window.windowDays, through: window.through, items };
+    });
   }
   async get(companyId: number, id: string) {
     return this.tenant(companyId, async (tx) => {
       const row = await this.one(companyId, this.persistence.collections.document, id, tx);
-      return this.present(row);
+      return this.present(row, validityWindow(await this.persistence.expirationWindows(companyId, tx)));
     });
   }
-  private present(row: Row) {
+  private present(row: Row, window?: ReturnType<typeof validityWindow>) {
     const r = json(row);
     const { storageKey: _storageKey, multipartUploadId: _uploadId, parts: _parts, requestHash: _hash, ...data } = r.data;
     return {
@@ -852,9 +909,15 @@ export class DocumentsApplicationService {
       companyId: r.companyId,
       status: r.status,
       ...data,
+      ...(window ? classifyValidity(r.data.currentVersionId && currentDocumentStatuses.includes(r.status)
+        ? r.data.expiresAt : null, window) : {}),
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
     };
+  }
+  private currentVersionMetadata(version: Row, checksumSha256 = version.data.sha256 ?? null) {
+    return { currentVersionId: version.id, name: version.data.name, mimeType: version.data.mimeType,
+      sizeBytes: version.data.sizeBytes, expiresAt: version.data.expiresAt ?? null, checksumSha256 };
   }
   async updateMetadata(
     companyId: number,
@@ -863,7 +926,7 @@ export class DocumentsApplicationService {
     patch: Record<string, unknown>,
   ) {
     const row = await this.tenant(companyId, async (tx) => {
-    const row = await this.one(companyId, this.persistence.collections.document, id, tx);
+    const row = await this.one(companyId, this.persistence.collections.document, id, tx, true);
     if (['DELETED', 'PENDING_DELETION'].includes(row.status))
       throw fail('Documento indisponível para alteração.', 409);
     const allowed = [
@@ -879,7 +942,16 @@ export class DocumentsApplicationService {
     for (const [key, value] of Object.entries(patch)) {
       if (!allowed.includes(key)) throw fail(`Campo não editável: ${key}`);
       if (key === 'name' && typeof value === 'string') data.name = safeName(value);
-      else data[key] = value;
+      else if (key === 'expiresAt') {
+        const expiresAt = validityDate(value);
+        if (value !== null && !expiresAt) throw fail('Data de validade inválida.');
+        data.expiresAt = expiresAt;
+        const versionId = row.data.currentVersionId || row.data.pendingVersionId;
+        if (versionId) {
+          const version = await this.one(companyId, this.persistence.collections.documentVersion, versionId, tx, true);
+          await this.persistence.update(version, { data: { ...version.data, expiresAt } }, { transaction: tx });
+        }
+      } else data[key] = value;
     }
     if (row.data.retentionUntil && Date.parse(row.data.retentionUntil) > Date.now() &&
       (!data.retentionUntil || Date.parse(data.retentionUntil) < Date.parse(row.data.retentionUntil)))
@@ -901,40 +973,36 @@ export class DocumentsApplicationService {
     return this.present(row);
   }
   async versions(companyId: number, id: string) {
-    await this.get(companyId, id);
-    const rows = await this.tenant(companyId, (tx) =>
-      this.persistence.collections.documentVersion.findAll({
+    return this.tenant(companyId, async tx => {
+      const doc = await this.one(companyId, this.persistence.collections.document, id, tx);
+      const rows = await this.persistence.collections.documentVersion.findAll({
         where: { companyId, runId: id },
         order: [['version', 'DESC']],
         transaction: tx,
-      }),
-    );
-    return rows.map((r) => this.present(r));
+      });
+      return rows.map(row => ({ ...this.present(row), current: row.id === doc.data.currentVersionId }));
+    });
   }
   async download(
     companyId: number,
     actor: number,
     id: string,
     purpose: 'DOWNLOAD' | 'PREVIEW' = 'DOWNLOAD',
+    versionId?: string,
   ) {
-    const doc = await this.tenant(companyId, (tx) =>
-      this.one(companyId, this.persistence.collections.document, id, tx),
-    );
-    if (!['ACTIVE', 'ARCHIVED'].includes(doc.status))
-      throw fail('Documento ainda não está disponível para acesso.', 409);
-    const version = await this.tenant(companyId, (tx) =>
-      this.one(
-        companyId,
-        this.persistence.collections.documentVersion,
-        doc.data.currentVersionId,
-        tx,
-      ),
-    );
-    const key = version.data.storageKey;
-    if (!key || !key.startsWith(`tenants/${companyId}/documents/`))
-      throw fail('Referência de armazenamento inválida.', 500);
-    await this.tenant(companyId, (tx) =>
-      this.record(
+    const file = await this.tenant(companyId, async tx => {
+      const doc = await this.one(companyId, this.persistence.collections.document, id, tx);
+      if (!currentDocumentStatuses.includes(doc.status) || !doc.data.currentVersionId)
+        throw fail('Documento ainda não está disponível para acesso.', 409);
+      const selected = await this.persistence.collections.documentVersion.findOne({
+        where: { companyId, id: versionId ?? doc.data.currentVersionId, runId: id }, transaction: tx,
+      });
+      if (!selected || selected.status !== 'ACTIVE') throw fail('Versão indisponível.', 404);
+      const key = selected.data.storageKey;
+      if (typeof key !== 'string' || ![`${companyId}/documents/${id}/`, `tenants/${companyId}/documents/${id}/`]
+        .some(prefix => key.startsWith(prefix)))
+        throw fail('Referência de armazenamento inválida.', 500);
+      await this.record(
         companyId,
         this.persistence.collections.documentAccessLog,
         {
@@ -946,19 +1014,21 @@ export class DocumentsApplicationService {
           data: {
             actorUserId: actor,
             purpose,
-            versionId: version.id,
+            versionId: selected.id,
             at: new Date().toISOString(),
           },
         },
         tx,
-      ),
-    );
-    const url = await this.storage.downloadUrl(key, 120);
-    return { url, expiresInSeconds: 120, name: doc.data.name, mimeType: doc.data.mimeType };
+      );
+      return { key, mimeType: selected.data.mimeType,
+        name: selected.id === doc.data.currentVersionId ? doc.data.name ?? selected.data.name : selected.data.name };
+    });
+    const url = await this.storage.downloadUrl(file.key, DOCUMENT_LINK_SECONDS);
+    return { url, expiresInSeconds: DOCUMENT_LINK_SECONDS, name: file.name, mimeType: file.mimeType };
   }
   async archive(companyId: number, actor: number, id: string, restore = false) {
     const doc = await this.tenant(companyId, async tx => {
-    const doc = await this.one(companyId, this.persistence.collections.document, id, tx);
+    const doc = await this.one(companyId, this.persistence.collections.document, id, tx, true);
     if (doc.data.pendingVersionId && doc.data.pendingVersionId !== doc.data.currentVersionId)
       throw fail('Existe uma versão em processamento.', 409);
     if (restore && doc.status !== 'ARCHIVED')
@@ -1023,7 +1093,7 @@ export class DocumentsApplicationService {
     reason?: string,
   ) {
     const doc = await this.tenant(companyId, async tx => {
-    const doc = await this.one(companyId, this.persistence.collections.document, id, tx);
+    const doc = await this.one(companyId, this.persistence.collections.document, id, tx, true);
     if (doc.status !== 'PENDING_VALIDATION') throw fail('Documento não aguarda validação.', 409);
     const pending = await this.persistence.collections.documentValidation.findOne({
         where: { companyId, runId: id, status: 'PENDING' },
@@ -1061,7 +1131,7 @@ export class DocumentsApplicationService {
           data: {
             ...doc.data,
             validationStatus: decision,
-            ...(decision === 'APPROVED' ? { currentVersionId: version.id, mimeType: version.data.mimeType, sizeBytes: version.data.sizeBytes } : {}),
+            ...(decision === 'APPROVED' ? this.currentVersionMetadata(version) : {}),
             pendingVersionId: null,
           },
         },
@@ -1395,20 +1465,14 @@ export class DocumentsApplicationService {
     });
   }
   async getPolicy(companyId: number) {
-    return this.tenant(
-      companyId,
-      async (tx) =>
-        (
-          await this.persistence.collections.documentPolicy.findOne({
-            where: { companyId, key: 'policy' },
-            transaction: tx,
-          })
-        )?.data || {
-          requireValidation: true,
-          defaultConfidentiality: 'RESTRICTED',
-          maxFileBytes: Number(process.env.DOCUMENTS_MAX_FILE_BYTES || 104857600),
-        },
-    );
+    return this.tenant(companyId, async tx => {
+      const policy = await this.persistence.collections.documentPolicy.findOne({
+        where: { companyId, key: 'policy' }, transaction: tx,
+      });
+      const maximum = fileSizeLimit();
+      return { requireValidation: true, defaultConfidentiality: 'RESTRICTED', ...policy?.data,
+        maxFileBytes: Math.min(Number(policy?.data.maxFileBytes) || maximum, maximum) };
+    });
   }
   async updatePolicy(companyId: number, actor: number, input: Record<string, unknown>) {
     const row = await this.tenant(companyId, async (tx) => {
@@ -1453,48 +1517,5 @@ export class DocumentsApplicationService {
         })
       ).map(json),
     );
-  }
-  async markExpired(companyId: number) {
-    const rows = await this.tenant(companyId, (tx) =>
-      this.persistence.collections.document.findAll({
-        where: { companyId, status: { [Op.in]: ['ACTIVE', 'ARCHIVED'] } },
-        limit: 1000,
-        transaction: tx,
-      }),
-    );
-    let count = 0;
-    for (const doc of rows) {
-      const expires = doc.data.expiresAt;
-      if (!expires || new Date(expires) > new Date()) continue;
-      await this.tenant(companyId, async (tx) => {
-        const locked = await this.one(companyId, this.persistence.collections.document, doc.id, tx);
-        if (!['ACTIVE', 'ARCHIVED'].includes(locked.status)) return;
-        await this.persistence.update(
-          locked,
-          { status: 'EXPIRED', data: { ...locked.data, expiredAt: new Date().toISOString() } },
-          { transaction: tx },
-        );
-        const key = `expiry:${doc.id}:${String(expires).slice(0, 10)}`;
-        const old = await this.persistence.collections.documentExpiryAlert.findOne({
-          where: { companyId, key },
-          transaction: tx,
-        });
-        if (!old)
-          await this.record(
-            companyId,
-            this.persistence.collections.documentExpiryAlert,
-            {
-              id: randomUUID(),
-              status: 'PENDING',
-              runId: doc.id,
-              key,
-              data: { documentId: doc.id, expiresAt: expires, createdAt: new Date().toISOString() },
-            },
-            tx,
-          );
-      });
-      count++;
-    }
-    return count;
   }
 }

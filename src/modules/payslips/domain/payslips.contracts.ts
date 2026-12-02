@@ -37,6 +37,7 @@ export interface PayslipSnapshot {
     fullName: string;
     employeeCode: string;
     taxId?: string | null;
+    socialSecurityNumber?: string | null;
     department?: string | null;
     jobTitle?: string | null;
   };
@@ -47,6 +48,14 @@ export interface PayslipSnapshot {
   grossAmount: string;
   totalDeductions: string;
   netAmount: string;
+  originalNetAmount?: string;
+  legacyLoanAdjustment?: string;
+  contributionBase?: string;
+  taxableBase?: string;
+  paidAmount?: string;
+  outstandingBalance?: string;
+  excessPayment?: boolean;
+  paymentAsOf?: string;
   employerCostsAmount: string;
   currency: string;
   payrollSnapshotHash: string;

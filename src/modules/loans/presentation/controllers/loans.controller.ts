@@ -260,6 +260,7 @@ export class LoansController {
           req.params.id,
           req.params.repaymentId,
           (req.body as ReversalBody).reversalReference,
+          (req.body as ReversalBody).reason,
         ),
     );
     res.status(200).json({ success: true, data });
@@ -366,8 +367,18 @@ export class LoansController {
           context.actorUserId,
           req.params.id,
           body.action,
+          body.reason,
         ),
     );
+    res.status(200).json({ success: true, data });
+  }
+
+  async setInstallmentStatus(req: Request, res: Response): Promise<void> {
+    const context = this.context(req, res);
+    if (!context) return;
+    const data = await this.loans.execute(context.companyId, context.actorUserId, 'loans.installment.status_changed',
+      'loan_installment', repository => repository.setInstallmentStatus(context.companyId, context.actorUserId,
+        req.params.id, req.params.installmentId, req.body));
     res.status(200).json({ success: true, data });
   }
 

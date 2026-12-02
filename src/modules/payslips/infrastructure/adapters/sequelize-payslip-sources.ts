@@ -7,6 +7,7 @@ import {
 } from '../../../../shared/infrastructure/persistence/sequelize-record-store';
 import { EmployeeModel } from '../../../employees/infrastructure/persistence/models/employee.model';
 import { CompanyModel } from '../../../tenancy/infrastructure/persistence/models/company.model';
+import { SequelizePayrollDocuments } from '../../../payroll/infrastructure/adapters/sequelize-payroll-documents';
 import {
   PayrollEmployeeResultModel,
   PayrollRunModel,
@@ -19,6 +20,10 @@ import {
 } from '../../application/ports/payslip-persistence.port';
 
 export class SequelizePayslipSources implements PayslipSourcesPort {
+  private readonly documents = new SequelizePayrollDocuments();
+  document(companyId: number, runId: string, resultId: string, employeeId: string, context: RecordStoreContext) {
+    return this.documents.receipt(companyId, runId, resultId, employeeId, context);
+  }
   readonly results = new SequelizeRecordStore<PayslipPayrollResult>(
     PayrollEmployeeResultModel,
     'payslips',

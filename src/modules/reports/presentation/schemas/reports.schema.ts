@@ -7,6 +7,8 @@ export const reportFiltersSchema = z
     departmentId: z.coerce.number().int().positive().optional(),
     status: z.string().trim().max(30).optional(),
     limit: z.coerce.number().int().min(1).max(5000).optional(),
+    month: z.string().regex(/^[1-9]\d{3}-(0[1-9]|1[0-2])$/).optional(),
+    days: z.coerce.number().int().min(1).max(365).optional(),
   })
   .refine((v) => !v.from || !v.to || v.from <= v.to, { message: 'from must be before to' });
 export const executeReportSchema = z.object({

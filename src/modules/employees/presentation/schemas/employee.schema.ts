@@ -14,6 +14,14 @@ const dateOnly = z
   }, 'Invalid calendar date.');
 
 export const employeeIdSchema = z.string().uuid();
+const structure = {
+  organizationDepartmentId: employeeIdSchema.nullish(),
+  jobFunctionId: employeeIdSchema.nullish(),
+  costCenterId: employeeIdSchema.nullish(),
+  workEstablishmentId: employeeIdSchema.nullish(),
+};
+const baseSalary = z.string().trim().regex(/^(0|[1-9]\d{0,11})(?:\.\d{1,2})?$/).nullish();
+const normalAbsenceDayMinutes = z.number().int().min(1).max(1440).nullish();
 
 export const createEmployeeSchema = z.object({
   employeeNumber: z.string().trim().min(1).max(50),
@@ -27,13 +35,15 @@ export const createEmployeeSchema = z.object({
   departmentId: z.coerce.number().int().positive().optional().nullable(),
   jobTitle: z.string().trim().max(150).optional().nullable(),
   jobCategory: z.string().trim().max(100).optional().nullable(),
-});
+  ...structure,
+  normalAbsenceDayMinutes,
+}).strict();
 
 export const updateEmployeeSchema = z
   .object({
     firstName: z.string().trim().min(1).max(100).optional(),
     lastName: z.string().trim().min(1).max(100).optional(),
-  })
+  }).strict()
   .refine((value) => Object.keys(value).length > 0, {
     message: 'At least one field is required.',
   });
@@ -44,7 +54,8 @@ export const updateEmployeePersonalInfoSchema = z
     nationality: z.string().trim().max(80).nullable().optional(),
     email: z.string().trim().email().max(255).nullable().optional(),
     phone: z.string().trim().max(40).nullable().optional(),
-  })
+    normalAbsenceDayMinutes,
+  }).strict()
   .refine((value) => Object.keys(value).length > 0, {
     message: 'At least one field is required.',
   });
@@ -64,6 +75,7 @@ export const listEmployeesSchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   status: z.enum(['ACTIVE', 'SUSPENDED', 'ON_LEAVE', 'TERMINATED']).optional(),
+  archive: z.enum(['active', 'archived', 'all']).optional(),
   search: z.string().trim().max(100).optional(),
 }).refine(chronological, admissionRangeMessage);
 
@@ -86,12 +98,15 @@ export const rehireEmployeeSchema = z.object({
 });
 
 export const transferEmployeeSchema = z.object({
-  departmentId: z.coerce.number().int().positive().nullable(),
-  jobTitle: z.string().trim().max(150).nullable(),
-  jobCategory: z.string().trim().max(100).nullable(),
+  departmentId: z.coerce.number().int().positive().nullish(),
+  jobTitle: z.string().trim().max(150).nullish(),
+  jobCategory: z.string().trim().max(100).nullish(),
+  ...structure,
+  baseSalary,
   effectiveFrom: dateOnly,
   reason: z.string().trim().min(1).max(500),
-});
+}).strict().refine(({ effectiveFrom: _date, reason: _reason, ...changes }) =>
+  Object.values(changes).some(value => value !== undefined), 'A professional change is required.');
 
 export const addEmployeeDependentSchema = z.object({
   fullName: z.string().trim().min(1).max(200),
@@ -121,6 +136,7 @@ export const exportEmployeesSchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(1000).default(100),
   status: z.enum(['ACTIVE', 'SUSPENDED', 'ON_LEAVE', 'TERMINATED']).optional(),
+  archive: z.enum(['active', 'archived', 'all']).optional(),
   search: z.string().trim().max(100).optional(),
   format: z.enum(['json', 'csv']).default('json'),
 }).refine(chronological, admissionRangeMessage);

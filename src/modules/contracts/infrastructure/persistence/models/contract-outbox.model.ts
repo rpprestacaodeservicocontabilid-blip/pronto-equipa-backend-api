@@ -34,5 +34,5 @@ ContractOutboxModel.init(
     occurredAt: { type: DataTypes.DATE, allowNull: false },
     publishedAt: { type: DataTypes.DATE, allowNull: true },
   },
-  { sequelize, tableName: 'contract_outbox', updatedAt: false },
+  { sequelize, tableName: 'contract_outbox', timestamps: false },
 );

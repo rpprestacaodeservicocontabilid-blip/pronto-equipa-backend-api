@@ -25,10 +25,14 @@ import {
   ValidationError,
 } from '../../../../shared/errors/app.error';
 
-import { hash, cents, validateCalculation } from '../../../payroll/domain/payroll-result';
+import { hash, cents, signedCents, validateCalculation } from '../../../payroll/domain/payroll-result';
+import type { PayrollDocument } from '../../../payroll/domain/payroll-document';
+import { businessDate } from '../../../../shared/utils/business-date';
+import { isChristmas } from '../../../salary-structure/domain/recurring-allowance';
 
 type RecordData = Record<string, any>;
 const now = () => new Date().toISOString();
+const availableDocuments = ['VALIDATED', 'PUBLISHED', 'SUPERSEDED', 'ARCHIVED'] as const;
 const rec = (model: any) =>
   model as {
     id: string;
@@ -69,6 +73,42 @@ export class PayslipsApplicationService {
       ...publicData
     } = data;
     return publicData;
+  }
+
+  private documentSnapshot(snapshot: PayslipSnapshot, document: PayrollDocument): PayslipSnapshot {
+    if (!snapshot || snapshot.payrollSnapshotHash !== document.payrollSnapshotHash ||
+        snapshot.employeeId !== document.employeeId || snapshot.payrollRunId !== document.runId ||
+        snapshot.payrollResultId !== document.resultId || snapshot.engineVersion !== document.calculation.engineVersion ||
+        snapshot.legalRuleSetVersion !== document.calculation.legalRuleSetVersion ||
+        cents(snapshot.grossAmount) !== cents(document.calculation.grossAmount) ||
+        cents(snapshot.grossAmount) - signedCents(snapshot.totalDeductions) !== cents(snapshot.netAmount))
+      throw new ConflictError('O recibo não corresponde à memória preservada do fecho.');
+    const lines = document.calculation.lines.map((line, index): PayslipLine => ({
+      code: line.code, description: String(line.description ?? (isChristmas(line.code) ? 'Natal' : line.code)), type: line.type,
+      amount: line.amount, sourceReference: line.sourceReference, displayOrder: index + 1,
+    }));
+    for (const movement of document.legacyLoanMovements) {
+      lines.push({ code: 'LOAN_CONFIRMED_AD_HOC', description: 'Desconto avulso de empréstimo confirmado',
+        type: 'DEDUCTION', amount: movement.amount, sourceReference: `loan-repayment:${movement.id}`, displayOrder: lines.length + 1 });
+    }
+    return { ...snapshot, employer: document.employer, employee: document.employee, period: document.period,
+      earnings: lines.filter(line => line.type === 'EARNING'), deductions: lines.filter(line => line.type === 'DEDUCTION'),
+      employerCosts: lines.filter(line => line.type === 'EMPLOYER_COST'),
+      totalDeductions: document.deductions, netAmount: document.net, originalNetAmount: document.calculation.netAmount,
+      legacyLoanAdjustment: document.loanAdjustment, paidAmount: document.paid, outstandingBalance: document.balance,
+      ...(typeof document.calculation.contributionBase === 'string' ? { contributionBase: document.calculation.contributionBase } : {}),
+      ...(typeof document.calculation.taxableAmount === 'string' ? { taxableBase: document.calculation.taxableAmount } : {}),
+      excessPayment: document.excess, paymentAsOf: businessDate() };
+  }
+
+  private async currentData(companyId: number, data: RecordData, transaction: RecordStoreContext, existing?: PayrollDocument) {
+    if (!this.sources.document) return data;
+    const document = existing ?? await this.sources.document(companyId, String(data.payrollRunId), String(data.payrollResultId),
+      String(data.employeeId), transaction);
+    const snapshot = this.documentSnapshot(data.snapshot as PayslipSnapshot, document);
+    return { ...data, snapshot, totalDeductions: snapshot.totalDeductions, netAmount: snapshot.netAmount,
+      originalNetAmount: snapshot.originalNetAmount, legacyLoanAdjustment: snapshot.legacyLoanAdjustment,
+      paidAmount: snapshot.paidAmount, outstandingBalance: snapshot.outstandingBalance, excessPayment: snapshot.excessPayment };
   }
 
   private tenant<T>(
@@ -216,6 +256,7 @@ export class PayslipsApplicationService {
         transaction,
       });
       if (!result) throw new NotFoundError('Closed payroll result');
+      const document = await this.sources.document?.(companyId, input.payrollRunId, input.payrollResultId, input.employeeId, transaction);
       const template = await this.findTemplateVersion(
         companyId,
         input.templateVersionId,
@@ -234,7 +275,9 @@ export class PayslipsApplicationService {
           throw new ConflictError(
             'This payroll result already has a payslip. Use a correction run or issue a duplicate copy.',
           );
-        if (previous.status !== 'GENERATION_FAILED') return { existing: previous };
+        if (previous.status !== 'GENERATION_FAILED') return {
+          existing: { ...previous, data: await this.currentData(companyId, previous.data, transaction, document) },
+        };
         const retryData = { ...previous.data, status: 'GENERATING', updatedAt: now() };
         await this.persistence.update(
           existing,
@@ -260,10 +303,10 @@ export class PayslipsApplicationService {
       const calculation = validateCalculation(result.calculationSnapshot);
       if (
         calculation.employeeId !== input.employeeId ||
-        calculation.grossAmount !== String(result.grossAmount) ||
-        calculation.deductionsAmount !== String(result.deductionsAmount) ||
-        calculation.netAmount !== String(result.netAmount) ||
-        calculation.employerCostsAmount !== String(result.employerCostsAmount)
+        cents(calculation.grossAmount) !== cents(String(result.grossAmount)) ||
+        signedCents(calculation.deductionsAmount) !== signedCents(String(result.deductionsAmount)) ||
+        cents(calculation.netAmount) !== cents(String(result.netAmount)) ||
+        cents(calculation.employerCostsAmount) !== cents(String(result.employerCostsAmount))
       )
         throw new ConflictError(
           'Payroll result does not reconcile with its immutable calculation snapshot.',
@@ -285,11 +328,11 @@ export class PayslipsApplicationService {
         else employerCosts.push(entry);
       }
       if (
-        cents(calculation.grossAmount) - cents(calculation.deductionsAmount) !==
+        cents(calculation.grossAmount) - signedCents(calculation.deductionsAmount) !==
         cents(calculation.netAmount)
       )
         throw new ValidationError('Payroll result totals do not reconcile.');
-      const snapshot: PayslipSnapshot = {
+      let snapshot: PayslipSnapshot = {
         tenantId: String(companyId),
         employeeId: input.employeeId,
         payrollRunId: input.payrollRunId,
@@ -320,6 +363,7 @@ export class PayslipsApplicationService {
         engineVersion: calculation.engineVersion,
         legalRuleSetVersion: calculation.legalRuleSetVersion,
       };
+      if (document) snapshot = this.documentSnapshot(snapshot, document);
       const id = randomUUID(),
         issuedAt = now(),
         verificationCode = randomBytes(12).toString('hex').toUpperCase();
@@ -515,9 +559,12 @@ export class PayslipsApplicationService {
   }
 
   async get(companyId: number, id: string) {
-    return this.tenant(companyId, async (transaction) =>
-      this.present((await this.findPayslip(companyId, id, transaction)).data),
-    );
+    return this.tenant(companyId, async transaction => {
+      const row = await this.findPayslip(companyId, id, transaction);
+      const data = availableDocuments.some(status => status === row.status)
+        ? await this.currentData(companyId, row.data, transaction) : row.data;
+      return this.present(data);
+    });
   }
   async download(
     companyId: number,
@@ -525,24 +572,37 @@ export class PayslipsApplicationService {
     actorUserId: number,
     action: 'DOWNLOAD' | 'PRINT' = 'DOWNLOAD',
   ) {
-    const payslip = await this.tenant(companyId, async (transaction) =>
-      this.findPayslip(companyId, id, transaction),
-    );
-    if (!['VALIDATED', 'PUBLISHED', 'SUPERSEDED', 'ARCHIVED'].includes(payslip.status))
-      throw new ConflictError('Payslip document is not available.');
-    const file = await this.storage.read(String(payslip.data.documentStorageKey));
-    if (createHash('sha256').update(file).digest('hex') !== payslip.data.documentHash)
+    const payslip = await this.tenant(companyId, async transaction => {
+      const row = await this.findPayslip(companyId, id, transaction);
+      if (!availableDocuments.some(status => status === row.status)) throw new ConflictError('Payslip document is not available.');
+      return { ...row, data: await this.currentData(companyId, row.data, transaction) };
+    });
+    const original = await this.storage.read(String(payslip.data.documentStorageKey));
+    if (createHash('sha256').update(original).digest('hex') !== payslip.data.documentHash)
       throw new ConflictError('Payslip document integrity check failed.');
+    const render = {
+      ...payslip.data.snapshot, payslipNumber: payslip.data.number, issuedAt: payslip.data.issuedAt,
+      verificationCode: payslip.data.verificationCode, template: payslip.data.templateSnapshot?.layoutConfig ?? {},
+      ...(payslip.data.isDuplicateCopy ? { copyLabel: 'SEGUNDA VIA - DOCUMENTO REPRODUZIDO' } : {}),
+    };
+    const rendered = this.sources.document ? this.renderer.render(render) : original;
+    const file = original.equals(rendered) ? original : this.renderer.render({
+      ...render, copyLabel: payslip.data.isDuplicateCopy ? 'SEGUNDA VIA - SITUACAO ACTUAL DE PAGAMENTO' : 'COPIA DE CONSULTA - SITUACAO ACTUAL DE PAGAMENTO',
+    });
     await this.logAccess(companyId, id, actorUserId, action);
     return {
       file,
       name: `${payslip.data.number}.pdf`,
       mimeType: 'application/pdf',
-      hash: payslip.data.documentHash,
+      hash: createHash('sha256').update(file).digest('hex'),
+      ...(file === original ? {} : { originalHash: String(payslip.data.documentHash) }),
     };
   }
   async preview(companyId: number, id: string) {
-    const row = await this.tenant(companyId, (tx) => this.findPayslip(companyId, id, tx));
+    const row = await this.tenant(companyId, async tx => {
+      const item = await this.findPayslip(companyId, id, tx);
+      return { ...item, data: await this.currentData(companyId, item.data, tx) };
+    });
     return {
       id,
       status: row.data.status,
@@ -555,6 +615,11 @@ export class PayslipsApplicationService {
         grossAmount: row.data.grossAmount,
         totalDeductions: row.data.totalDeductions,
         netAmount: row.data.netAmount,
+        originalNetAmount: row.data.originalNetAmount,
+        legacyLoanAdjustment: row.data.legacyLoanAdjustment,
+        paidAmount: row.data.paidAmount,
+        outstandingBalance: row.data.outstandingBalance,
+        excessPayment: row.data.excessPayment,
         currency: row.data.currency,
       },
     };
@@ -569,6 +634,7 @@ export class PayslipsApplicationService {
       if (!row) throw new NotFoundError('Payslip');
       if (!['VALIDATED', 'PUBLISHED'].includes(row.status))
         throw new ConflictError('Only validated payslips can be published.');
+      await this.currentData(companyId, rec(row).data, transaction);
       if (row.status === 'PUBLISHED') return rec(row).data;
       if (rec(row).data.type === 'CORRECTION' && !rec(row).data.originalPayslipId)
         throw new ConflictError('Link the correction to its original payslip before publishing.');
@@ -1387,7 +1453,10 @@ export class PayslipsApplicationService {
     );
   }
   async duplicateCopy(companyId: number, actor: number, id: string) {
-    const original = await this.tenant(companyId, (tx) => this.findPayslip(companyId, id, tx));
+    const original = await this.tenant(companyId, async tx => {
+      const row = await this.findPayslip(companyId, id, tx);
+      return { ...row, data: await this.currentData(companyId, row.data, tx) };
+    });
     if (!['VALIDATED', 'PUBLISHED', 'SUPERSEDED', 'ARCHIVED'].includes(original.status))
       throw new ConflictError('Only an issued payslip can have a duplicate copy.');
     const source = await this.storage.read(original.data.documentStorageKey);
@@ -1420,6 +1489,7 @@ export class PayslipsApplicationService {
       documentHash: fileHash,
       verificationCodeHash: createHash('sha256').update(code).digest('hex'),
       verificationCode: code,
+      issuedAt,
       createdAt: issuedAt,
       updatedAt: issuedAt,
     };
@@ -1546,7 +1616,8 @@ export class PayslipsApplicationService {
         transaction: tx,
       });
       if (!payslip || payslip.status !== 'PUBLISHED') throw new NotFoundError('My payslip');
-      return rec(payslip);
+      const item = rec(payslip);
+      return { ...item, data: await this.currentData(companyId, item.data, tx) };
     });
     await this.logAccess(companyId, id, userId, 'VIEW');
     return this.present(row.data);

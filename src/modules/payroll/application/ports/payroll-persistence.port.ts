@@ -29,6 +29,18 @@ export interface PayrollRunRecord {
   reason: string | null;
   idempotencyKey: string;
   createdBy: number;
+  preparationVersion: number;
+  year: number;
+  month: number;
+  sequence: number;
+  monthlyPreparation: boolean;
+  approvalResetVersion: number;
+}
+export interface PayrollYearRecord {
+  id: string;
+  companyId: number;
+  year: number;
+  createdAt: Date;
 }
 export interface PayrollPeriodRecord {
   id: string;
@@ -59,6 +71,7 @@ export interface PayrollInputRecord {
   runId: string;
   employeeId: string;
   inputHash: string;
+  preparationVersion: number;
   snapshotData: unknown;
 }
 export interface PayrollOutboxRecord {
@@ -72,6 +85,7 @@ export interface PayrollOutboxRecord {
 export type PayrollWorkflowCollection =
   | 'payrollAdjustment'
   | 'payrollApproval'
+  | 'payrollAnnulment'
   | 'payrollBatch'
   | 'payrollCalculation'
   | 'payrollClosing'
@@ -80,10 +94,12 @@ export type PayrollWorkflowCollection =
   | 'payrollItem'
   | 'payrollLine'
   | 'payrollPolicy'
+  | 'payrollPreparation'
   | 'payrollExport';
 export interface PayrollPersistencePort {
   collections: Record<PayrollWorkflowCollection, RecordStorePort<PayrollWorkflowRecord>>;
   runs: RecordStorePort<PayrollRunRecord>;
+  years: RecordStorePort<PayrollYearRecord>;
   periods: RecordStorePort<PayrollPeriodRecord>;
   results: RecordStorePort<PayrollResultRecord>;
   inputs: RecordStorePort<PayrollInputRecord>;
@@ -94,7 +110,9 @@ export interface PayrollPersistencePort {
     options?: { transaction?: RecordStoreContext },
   ): Promise<PayrollWorkflowRecord>;
   employeeCount(query: RecordQuery): Promise<number>;
+  employeeIds(query: RecordQuery): Promise<string[]>;
   releaseLoans(changes: { payrollRunId: null }, query: RecordQuery): Promise<number>;
+  lockCompany(companyId: number, transaction: RecordStoreContext): Promise<void>;
 }
 export interface PayrollLoanReservationPort {
   reserve(
@@ -105,8 +123,23 @@ export interface PayrollLoanReservationPort {
     context: RecordStoreContext,
     simulation: boolean,
   ): Promise<void>;
+  settle?(companyId: number, runId: string, actor: number, snapshot: PayrollInputSnapshot,
+    result: PayrollCalculationResult, context: RecordStoreContext): Promise<void>;
+  assertCurrent?(companyId: number, runId: string, snapshot: PayrollInputSnapshot,
+    result: PayrollCalculationResult, context: RecordStoreContext): Promise<void>;
+  reverseClosing?(companyId: number, runId: string, actor: number, reason: string,
+    lines: PayrollCalculationResult['lines'], context: RecordStoreContext): Promise<string[]>;
+}
+export interface PayrollClosingControlsPort {
+  assertAdministrator(companyId: number, actor: number, context: RecordStoreContext): Promise<void>;
+  assertFiscalIdentity(companyId: number, employeeIds: string[], context: RecordStoreContext): Promise<void>;
+  reconcilePayments(companyId: number, resultIds: string[], context: RecordStoreContext): Promise<Record<string, unknown>>;
+  assertEngineVersion(version: string): void;
 }
 export interface PayrollExportRendererPort {
-  pdf(rows: string[][]): Buffer;
+  pdf(rows: string[][], options?: { fitToOnePage?: boolean }): Buffer;
   xlsx(rows: string[][]): Buffer;
+}
+export interface PayrollDocumentExportPort {
+  sheet(companyId: number, runId: string, context: RecordStoreContext): Promise<string[][]>;
 }

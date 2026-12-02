@@ -2,6 +2,15 @@ import { BadRequestError } from '../../../../shared/errors/app.error';
 import { ConflictError } from '../../../../shared/errors/app.error';
 import { CompanyStatus } from '../value-objects/company-status';
 
+export interface CompanyProfile {
+  tradeName?: string | null;
+  inssRegistration?: string | null;
+  address?: string | null;
+  province?: string | null;
+  municipality?: string | null;
+  logoUrl?: string | null;
+}
+
 export interface CompanyProps {
   id: number;
   name: string;
@@ -13,6 +22,8 @@ export interface CompanyProps {
   timezone: string;
   locale: string;
   settings: Record<string, unknown> | null;
+  profile?: CompanyProfile | null;
+  isDemo?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +37,8 @@ export interface CreateCompanyProps {
   timezone?: string;
   locale?: string;
   settings?: Record<string, unknown> | null;
+  profile?: CompanyProfile | null;
+  isDemo?: boolean;
 }
 
 export interface CompanyProfilePatch {
@@ -35,6 +48,7 @@ export interface CompanyProfilePatch {
   phone?: string | null;
   timezone?: string;
   locale?: string;
+  profile?: CompanyProfile;
 }
 
 export interface CompanyPrimitives {
@@ -48,6 +62,8 @@ export interface CompanyPrimitives {
   timezone: string;
   locale: string;
   settings: Record<string, unknown> | null;
+  profile: CompanyProfile | null;
+  isDemo: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -64,12 +80,8 @@ export class Company {
   static create(props: CreateCompanyProps): Company {
     const name = String(props.name ?? '').trim();
 
-    if (!name) {
-      throw new BadRequestError('Company name is required.');
-    }
-
-    if (name.length > 150) {
-      throw new BadRequestError('Company name must not exceed 150 characters.');
+    if (name.length < 2 || name.length > 200) {
+      throw new BadRequestError('Company name must contain 2 to 200 characters.');
     }
 
     const now = new Date();
@@ -85,6 +97,8 @@ export class Company {
       timezone: props.timezone?.trim() || 'Africa/Luanda',
       locale: props.locale?.trim() || 'pt-AO',
       settings: props.settings ?? null,
+      profile: props.profile ?? null,
+      isDemo: props.isDemo === true,
       createdAt: now,
       updatedAt: now,
     });
@@ -122,12 +136,8 @@ export class Company {
     if (patch.name !== undefined) {
       const name = String(patch.name).trim();
 
-      if (!name) {
-        throw new BadRequestError('Company name is required.');
-      }
-
-      if (name.length > 150) {
-        throw new BadRequestError('Company name must not exceed 150 characters.');
+      if (name.length < 2 || name.length > 200) {
+        throw new BadRequestError('Company name must contain 2 to 200 characters.');
       }
 
       this.props.name = name;
@@ -153,6 +163,7 @@ export class Company {
       this.props.locale = String(patch.locale).trim() || 'pt-AO';
     }
 
+    if (patch.profile !== undefined) this.props.profile = { ...this.props.profile, ...patch.profile };
     this.props.updatedAt = new Date();
   }
 
@@ -186,6 +197,8 @@ export class Company {
       timezone: this.props.timezone,
       locale: this.props.locale,
       settings: this.props.settings,
+      profile: this.props.profile ?? null,
+      isDemo: this.props.isDemo === true,
       createdAt: this.props.createdAt,
       updatedAt: this.props.updatedAt,
     };

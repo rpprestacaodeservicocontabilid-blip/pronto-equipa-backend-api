@@ -1,5 +1,13 @@
 name: prontoequipas-dev
 
+x-database-environment: &database-environment
+  DB_DIALECT: mysql
+  DB_HOST: mysql
+  DB_PORT: 3306
+  DB_NAME: ${DB_NAME:-prontoequipas}
+  DB_USER: ${DB_USER:-prontoequipas}
+  DB_PASSWORD: ${DB_PASSWORD:-prontoequipas_dev_only}
+
 services:
   api:
     build:
@@ -9,15 +17,10 @@ services:
       - path: .env
         required: false
     environment:
+      <<: *database-environment
       NODE_ENV: development
       HOST: 0.0.0.0
       PORT: 3333
-      DB_DIALECT: mysql
-      DB_HOST: mysql
-      DB_PORT: 3306
-      DB_NAME: ${DB_NAME:-prontoequipas}
-      DB_USER: ${DB_USER:-prontoequipas}
-      DB_PASSWORD: ${DB_PASSWORD:-prontoequipas_dev_only}
       JWT_SECRET: ${JWT_SECRET:-local-dev-only-change-before-use}
       REDIS_URL: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
@@ -29,8 +32,8 @@ services:
       - app_storage:/app/storage
       - api_logs:/app/logs
     depends_on:
-      mysql:
-        condition: service_healthy
+      migrations:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     security_opt:
@@ -55,8 +58,21 @@ services:
         max-size: 10m
         max-file: "5"
 
+  migrations:
+    build:
+      context: .
+      target: migrations
+    environment:
+      <<: *database-environment
+      DB_SSL: "false"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+
   mysql:
     image: ${MYSQL_IMAGE:-mysql:8.4}
+    command: ["--log-bin-trust-function-creators=ON"]
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-local-root-only}
       MYSQL_DATABASE: ${DB_NAME:-prontoequipas}

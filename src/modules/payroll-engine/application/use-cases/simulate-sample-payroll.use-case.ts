@@ -40,6 +40,7 @@ export class SimulateSamplePayrollUseCase {
       period,
       currency: 'AOA',
       engineVersion: PAYROLL_ENGINE_VERSION,
+      simulation: true,
       legalRules: { ...rules, integrityHash: sha256(rules) },
       segments: [{
         ...period,

@@ -52,7 +52,7 @@ async function forCompanies(companyId: number | undefined, read: (id: number) =>
   if (companyId !== undefined) { await read(companyId); return; }
   let after = 0;
   for (;;) {
-    const rows = await CompanyModel.findAll({ attributes: ['id'], where: { id: { [Op.gt]: after } }, order: [['id', 'ASC']], limit: 100 });
+    const rows = await CompanyModel.findAll({ attributes: ['id'], where: { isDemo: false, id: { [Op.gt]: after } }, order: [['id', 'ASC']], limit: 100 });
     for (const row of rows) await read(row.id);
     if (rows.length < 100) return;
     after = rows[rows.length - 1].id;

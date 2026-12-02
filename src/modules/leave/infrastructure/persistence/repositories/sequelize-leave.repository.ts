@@ -1,9 +1,11 @@
-import { Op, QueryTypes, Transaction } from 'sequelize';
-import { sequelize } from '../../../../../infra/database';
+import { col, fn, Op, Transaction } from 'sequelize';
+import { withLeaveTenant as withTenant } from '../leave-tenant-transaction';
+import { businessDate } from '../../../../../shared/utils/business-date';
 import { LeaveAccountProps } from '../../../domain/aggregates/leave-account.aggregate';
 import { LeaveRequestProps, LeaveType } from '../../../domain/aggregates/leave-request.aggregate';
 import {
   LeaveAbsenceRecord,
+  AnnualBalanceListQuery,
   LeaveAccountListQuery,
   LeaveBalanceSummary,
   LeaveEntitlementRecord,
@@ -16,7 +18,7 @@ import {
 } from '../../../domain/repositories/leave.repository';
 import { LeaveMovementType } from '../../../domain/value-objects/leave-balance.vo';
 import { LeaveBalance } from '../../../domain/value-objects/leave-balance.vo';
-import { BLOCKING_LEAVE_STATUSES } from '../../../domain/value-objects/leave-status.vo';
+import { APPROVED_LEAVE_STATUSES, BLOCKING_LEAVE_STATUSES, RESERVED_LEAVE_STATUSES } from '../../../domain/value-objects/leave-status.vo';
 import { LeaveAccountModel } from '../models/leave-account.model';
 import { LeaveApprovalModel } from '../models/leave-approval.model';
 import { LeaveBalanceMovementModel } from '../models/leave-balance-movement.model';
@@ -32,22 +34,6 @@ const dateOnly = (value: unknown): string => String(value).slice(0, 10);
 
 const startOfDay = (value: string): Date => new Date(`${value}T00:00:00.000Z`);
 const endOfDay = (value: string): Date => new Date(`${value}T23:59:59.999Z`);
-
-/** Consultas lêem sempre com tenant aplicado (mesmo padrão das escritas). */
-const withTenant = async <T>(
-  companyId: number,
-  operation: (transaction: Transaction) => Promise<T>,
-): Promise<T> =>
-  sequelize.transaction(async (transaction) => {
-    if (sequelize.getDialect() === 'postgres') {
-      await sequelize.query("SELECT set_config('app.current_tenant', :companyId, true)", {
-        replacements: { companyId: String(companyId) },
-        type: QueryTypes.SELECT,
-        transaction,
-      });
-    }
-    return operation(transaction);
-  });
 
 const mapAccount = (row: LeaveAccountModel): LeaveAccountProps => ({
   id: row.id,
@@ -85,6 +71,7 @@ const mapMovement = (row: LeaveBalanceMovementModel): LeaveMovementRecord => ({
   entitlementId: row.entitlementId,
   movementType: row.movementType as LeaveMovementType,
   days: row.days,
+  balanceYear: row.balanceYear,
   referenceId: row.referenceId,
   reason: row.reason,
   actorUserId: row.actorUserId,
@@ -162,7 +149,7 @@ export class SequelizeLeaveRepository implements LeaveRepository {
 
   async listBalances(
     companyId: number,
-    query: LeaveAccountListQuery,
+    query: AnnualBalanceListQuery,
   ): Promise<PaginatedLeave<LeaveBalanceSummary>> {
     return withTenant(companyId, async (transaction) => {
       const where: Record<string | symbol, unknown> = { companyId };
@@ -180,33 +167,8 @@ export class SequelizeLeaveRepository implements LeaveRepository {
         transaction,
       });
 
-      const accountIds = result.rows.map((row) => row.id);
-      const movements = accountIds.length
-        ? await LeaveBalanceMovementModel.findAll({
-            where: { companyId, accountId: { [Op.in]: accountIds } },
-            transaction,
-          })
-        : [];
-
-      const byAccount = new Map<string, Array<{ movementType: LeaveMovementType; days: number }>>();
-      for (const movement of movements) {
-        const list = byAccount.get(movement.accountId) ?? [];
-        list.push({
-          movementType: movement.movementType as LeaveMovementType,
-          days: movement.days,
-        });
-        byAccount.set(movement.accountId, list);
-      }
-
       return {
-        data: result.rows.map((row) => {
-          const balance = LeaveBalance.fromMovements(byAccount.get(row.id) ?? []);
-          return {
-            accountId: row.id,
-            employeeId: row.employeeId,
-            ...balance.toPrimitives(),
-          };
-        }),
+        data: await this.annualBalances(companyId, result.rows, query.year, transaction),
         pagination: paginationOf(query.page, query.limit, result.count),
       };
     });
@@ -240,7 +202,7 @@ export class SequelizeLeaveRepository implements LeaveRepository {
 
       const [row] = (await LeaveBalanceMovementModel.findAll({
         where,
-        attributes: [[sequelize.fn('SUM', sequelize.col('days')), 'total']],
+        attributes: [[fn('SUM', col('days')), 'total']],
         raw: true,
         transaction,
       })) as unknown as Array<{ total: string | number | null }>;
@@ -301,7 +263,7 @@ export class SequelizeLeaveRepository implements LeaveRepository {
     });
   }
 
-  async getBalance(companyId: number, accountId: string): Promise<LeaveBalanceSummary | null> {
+  async getBalance(companyId: number, accountId: string, year?: number): Promise<LeaveBalanceSummary | null> {
     return withTenant(companyId, async (transaction) => {
       const account = await LeaveAccountModel.findOne({
         where: { id: accountId, companyId },
@@ -309,22 +271,54 @@ export class SequelizeLeaveRepository implements LeaveRepository {
       });
       if (!account) return null;
 
-      const movements = await LeaveBalanceMovementModel.findAll({
-        where: { companyId, accountId },
-        transaction,
-      });
-      const balance = LeaveBalance.fromMovements(
-        movements.map((row) => ({
-          movementType: row.movementType as LeaveMovementType,
-          days: row.days,
-        })),
-      );
+      const [balance] = await this.annualBalances(companyId, [account], year, transaction);
+      return balance;
+    });
+  }
 
-      return {
-        accountId: account.id,
-        employeeId: account.employeeId,
-        ...balance.toPrimitives(),
-      };
+  private async annualBalances(
+    companyId: number, accounts: LeaveAccountModel[], inputYear: number | undefined, transaction: Transaction,
+  ): Promise<LeaveBalanceSummary[]> {
+    if (!accounts.length) return [];
+    const year = inputYear ?? Number(businessDate().slice(0, 4));
+    const accountId = { [Op.in]: accounts.map(account => account.id) };
+    const dates = { [Op.gte]: `${year}-01-01`, [Op.lt]: `${year + 1}-01-01` };
+    const movements = await LeaveBalanceMovementModel.findAll({
+      where: { companyId, accountId, movementType: { [Op.in]: ['ACCRUAL', 'ADJUSTMENT'] },
+        [Op.or]: [{ balanceYear: year }, { balanceYear: null }] },
+      transaction,
+    });
+    const entitlements = await LeaveEntitlementModel.findAll({
+      where: { companyId, accountId, accrualPeriodStart: dates }, attributes: ['id'], transaction,
+    });
+    const requests = await LeaveRequestModel.findAll({
+      where: { companyId, accountId, startDate: dates, status: { [Op.in]: [...APPROVED_LEAVE_STATUSES] } },
+      attributes: ['accountId', 'status', 'requestedDays'], transaction,
+    });
+    const entitlementIds = new Set(entitlements.map(row => row.id));
+    const movementsByAccount = new Map<string, LeaveBalanceMovementModel[]>();
+    for (const movement of movements) {
+      const matchesYear = movement.balanceYear === year || (movement.balanceYear == null &&
+        (movement.entitlementId ? entitlementIds.has(movement.entitlementId) :
+          Number(businessDate(new Date(movement.createdAt)).slice(0, 4)) === year));
+      if (!matchesYear) continue;
+      const group = movementsByAccount.get(movement.accountId) ?? [];
+      group.push(movement);
+      movementsByAccount.set(movement.accountId, group);
+    }
+    const approvedByAccount = new Map<string, { reserved: number; used: number }>();
+    for (const request of requests) {
+      const group = approvedByAccount.get(request.accountId) ?? { reserved: 0, used: 0 };
+      if (RESERVED_LEAVE_STATUSES.some(status => status === request.status)) group.reserved += request.requestedDays;
+      else group.used += request.requestedDays;
+      approvedByAccount.set(request.accountId, group);
+    }
+    return accounts.map(account => {
+      const { entitled, adjusted } = LeaveBalance.fromMovements(movementsByAccount.get(account.id) ?? []).props;
+      const { reserved, used } = approvedByAccount.get(account.id) ?? { reserved: 0, used: 0 };
+      const approvedDays = reserved + used;
+      return { accountId: account.id, employeeId: account.employeeId, year, entitled, adjusted,
+        reserved, used, approvedDays, available: entitled + adjusted - approvedDays };
     });
   }
 

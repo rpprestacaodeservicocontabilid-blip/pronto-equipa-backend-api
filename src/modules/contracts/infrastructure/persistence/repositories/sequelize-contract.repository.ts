@@ -1,11 +1,15 @@
 import { Op, QueryTypes, Transaction, UniqueConstraintError } from 'sequelize';
+import { randomUUID } from 'node:crypto';
 import { sequelize } from '../../../../../infra/database';
+import { businessDate } from '../../../../../shared/utils/business-date';
 import {
   ConflictError,
   NotFoundError,
   ValidationError,
 } from '../../../../../shared/errors/app.error';
 import { EmployeeModel } from '../../../../employees/infrastructure/persistence/models/employee.model';
+import { CompanyModel } from '../../../../tenancy/infrastructure/persistence/models/company.model';
+import { DocumentModel } from '../../../../documents/infrastructure/persistence/models/documents.models';
 import {
   EmploymentContract,
   EmploymentContractProps,
@@ -17,6 +21,8 @@ import {
   ContractType,
 } from '../../../domain/repositories/contract.repository';
 import { ContractPeriod } from '../../../domain/value-objects/contract-period.vo';
+import { ContractNumber } from '../../../domain/value-objects/contract-number.vo';
+import { addCivilDays, DEFAULT_EXPIRATION_WINDOWS, remainingCivilDays, validateExpirationWindows, validateReferenceDate } from '../../../domain/value-objects/contract-expiration';
 import { ContractOutboxModel } from '../models/contract-outbox.model';
 import { ContractAlertModel } from '../models/contract-alert.model';
 import { ContractRecordModel } from '../models/contract-record.model';
@@ -37,6 +43,7 @@ const mapContract = (row: EmploymentContractModel): EmploymentContractProps => (
   salaryAmount: row.salaryAmount === null ? null : String(row.salaryAmount),
   terms: row.terms,
   version: row.version,
+  previousContractId: row.previousContractId,
 });
 
 const withTenant = async <T>(
@@ -66,6 +73,7 @@ const typeToEvent: Record<string, string> = {
   TERMINATION: 'contracts.terminated',
   EXPIRED: 'contracts.expired',
   CANCELLED: 'contracts.cancelled',
+  ANNULMENT: 'contracts.annulled',
   ARCHIVE: 'contracts.archived',
 };
 
@@ -100,7 +108,7 @@ export class SequelizeContractRepository implements ContractRepository {
         where: {
           companyId: contract.companyId,
           employeeId: contract.employeeId,
-          status: { [Op.in]: ['PENDING_APPROVAL', 'APPROVED', 'ACTIVE', 'SUSPENDED'] },
+          status: { [Op.in]: ['PENDING_APPROVAL', 'APPROVED', 'ACTIVE', 'SUSPENDED', 'RENEWED'] },
           startDate: { [Op.lte]: contract.endDate ?? '9999-12-31' },
           [Op.or]: [{ endDate: null }, { endDate: { [Op.gte]: contract.startDate } }],
         },
@@ -161,13 +169,24 @@ export class SequelizeContractRepository implements ContractRepository {
       if (query.employeeId) where.employeeId = query.employeeId;
       if (query.status) where.status = query.status;
       if (query.typeCode) where.typeCode = query.typeCode;
-      if (query.expiringWithinDays !== undefined) {
-        const now = new Date().toISOString().slice(0, 10);
-        const until = new Date(Date.now() + query.expiringWithinDays * 86400000)
-          .toISOString()
-          .slice(0, 10);
-        where.status = 'ACTIVE';
-        where.endDate = { [Op.between]: [now, until] };
+      const expiration = query.expiration ?? (query.expiringWithinDays !== undefined ? 'upcoming' : undefined);
+      const today = query.asOfDate ?? businessDate();
+      const windows = expiration ? await this.expirationWindows(companyId, transaction) : [];
+      if (expiration) {
+        validateReferenceDate(today);
+        const maximum = windows[windows.length - 1];
+        const days = Math.min(query.expiringWithinDays ?? maximum, maximum);
+        const until = addCivilDays(today, days);
+        where.startDate = { [Op.lte]: today };
+        if (expiration === 'upcoming') {
+          where.status = 'ACTIVE';
+          where.endDate = { [Op.between]: [today, until] };
+        } else {
+          where[Op.or] = [
+            { status: 'ACTIVE', endDate: { [Op.lte]: until } },
+            { status: { [Op.in]: ['EXPIRED', 'SUSPENDED'] }, endDate: { [Op.lt]: today } },
+          ];
+        }
       }
       const result = await EmploymentContractModel.findAndCountAll({
         where,
@@ -176,11 +195,20 @@ export class SequelizeContractRepository implements ContractRepository {
         order: [
           ['endDate', 'ASC'],
           ['createdAt', 'DESC'],
+          ['id', 'ASC'],
         ],
         transaction,
       });
       return {
-        data: result.rows.map(mapContract),
+        data: result.rows.map(row => {
+          const contract = mapContract(row);
+          if (!expiration || !contract.endDate) return contract;
+          const daysRemaining = remainingCivilDays(today, contract.endDate);
+          return {
+            ...contract, daysRemaining,
+            alertWindow: daysRemaining < 0 ? null : windows.find(window => daysRemaining <= window) ?? null,
+          };
+        }),
         pagination: {
           page: query.page,
           limit: query.limit,
@@ -275,14 +303,17 @@ export class SequelizeContractRepository implements ContractRepository {
       this.assertVersion(row, expectedVersion);
       const current = mapContract(row);
       const aggregate = EmploymentContract.restore(current);
-      if (status === 'ACTIVE' && current.startDate > new Date().toISOString().slice(0, 10)) {
+      if (status === 'CANCELLED' && ['ACTIVE', 'SUSPENDED'].includes(current.status) &&
+          (recordType !== 'ANNULMENT' || typeof payload.reason !== 'string' || !payload.reason.trim()))
+        throw new ConflictError('Annulment of an effective contract requires a reason and the annulment operation.');
+      if (status === 'ACTIVE' && current.startDate > businessDate()) {
         throw new ConflictError('A contract cannot be activated before its start date.');
       }
       const changed = aggregate.transition(status);
       if (
         status === 'ACTIVE' &&
         changed.endDate &&
-        changed.endDate < new Date().toISOString().slice(0, 10)
+        changed.endDate < businessDate()
       ) {
         throw new ConflictError('An expired contract cannot be activated.');
       }
@@ -315,6 +346,8 @@ export class SequelizeContractRepository implements ContractRepository {
     actorUserId: number,
     payload: Record<string, unknown>,
   ): Promise<EmploymentContractProps> {
+    if (recordType === 'RENEWAL')
+      return this.renew(companyId, id, expectedVersion, actorUserId, payload);
     return withTenant(companyId, async (transaction) => {
       const row = await this.lockContract(companyId, id, transaction);
       this.assertVersion(row, expectedVersion);
@@ -334,38 +367,19 @@ export class SequelizeContractRepository implements ContractRepository {
         ...changes,
         version: row.version + 1,
       };
-      if (recordType === 'RENEWAL') {
-        const endDate = String(payload.newEndDate ?? '');
-        if (current.status !== 'ACTIVE')
-          throw new ConflictError('Only an active contract can be renewed.');
-        if (
-          !current.endDate ||
-          endDate <= current.endDate ||
-          endDate < new Date().toISOString().slice(0, 10)
-        ) {
-          throw new ValidationError('Renewal end date must extend the current contract term.');
-        }
-        const type = await ContractTypeModel.findOne({
+      if (recordType === 'DOCUMENT') {
+        const document = await DocumentModel.findOne({
           where: {
-            code: current.typeCode,
-            active: true,
-            [Op.or]: [{ companyId }, { companyId: null }],
+            id: String(payload.documentId ?? ''), companyId,
+            [Op.or]: [{ employeeId: row.employeeId }, { employeeId: null }],
+            status: { [Op.notIn]: ['DELETED', 'ARCHIVED', 'QUARANTINED'] },
           },
-          transaction,
+          attributes: ['id'], transaction,
         });
-        if (!type) throw new ValidationError('Contract type is no longer available.');
-        if (type.maxRenewals !== null) {
-          const count = await ContractRecordModel.count({
-            where: { companyId, contractId: id, type: 'RENEWAL' },
-            transaction,
-          });
-          if (count >= type.maxRenewals)
-            throw new ConflictError('Maximum contract renewals reached.');
-        }
-        updated.endDate = endDate;
+        if (!document) throw new NotFoundError('Document');
       } else if (recordType === 'AMENDMENT') {
         const effectiveDate = String(payload.effectiveDate ?? '');
-        if (effectiveDate < new Date().toISOString().slice(0, 10)) {
+        if (effectiveDate < businessDate()) {
           throw new ValidationError('Retroactive amendments are not permitted.');
         }
       } else if (recordType === 'SUSPENSION' && current.status !== 'ACTIVE') {
@@ -404,6 +418,91 @@ export class SequelizeContractRepository implements ContractRepository {
       );
       return updated;
     });
+  }
+
+  private async renew(companyId: number, id: string, expectedVersion: number,
+    actorUserId: number, payload: Record<string, unknown>): Promise<EmploymentContractProps> {
+    try {
+      return await withTenant(companyId, async transaction => {
+        const reference = await EmploymentContractModel.findOne({ where: { companyId, id }, attributes: ['employeeId'], transaction });
+        if (!reference) throw new NotFoundError('Contract');
+        // Match registration's lock order so concurrent registrations and renewals cannot overlap.
+        await EmployeeModel.findOne({
+          where: { companyId, id: reference.employeeId }, transaction, lock: transaction.LOCK.UPDATE,
+        });
+        const predecessor = await this.lockContract(companyId, id, transaction);
+        this.assertVersion(predecessor, expectedVersion);
+        const current = mapContract(predecessor);
+        const endDate = String(payload.newEndDate ?? '');
+        const today = businessDate();
+        const aggregate = EmploymentContract.restore(current);
+        aggregate.assertRenewable(endDate);
+        if (current.startDate > today)
+          throw new ConflictError('A contract cannot be renewed before its start date.');
+        if (endDate < today) throw new ValidationError('The renewal end date cannot precede today.');
+        if (typeof payload.reason !== 'string' || !payload.reason.trim()) throw new ValidationError('A renewal reason is required.');
+
+        const type = await ContractTypeModel.findOne({
+          where: { code: current.typeCode, active: true, [Op.or]: [{ companyId }, { companyId: null }] },
+          transaction,
+        });
+        if (!type) throw new ValidationError('Contract type is no longer available.');
+        if (type.maxRenewals !== null) {
+          const chain = [id];
+          let previousId = current.previousContractId;
+          while (previousId) {
+            if (chain.includes(previousId)) throw new ConflictError('Invalid contract renewal chain.');
+            chain.push(previousId);
+            const prior = await EmploymentContractModel.findOne({
+              where: { id: previousId, companyId, employeeId: current.employeeId },
+              attributes: ['previousContractId'], transaction,
+            });
+            previousId = prior?.previousContractId;
+          }
+          const count = await ContractRecordModel.count({
+            where: { companyId, contractId: { [Op.in]: chain }, type: 'RENEWAL' }, transaction,
+          });
+          if (count >= type.maxRenewals) throw new ConflictError('Maximum contract renewals reached.');
+        }
+        const startDate = addCivilDays(current.endDate!, 1);
+        ContractPeriod.create(startDate, endDate);
+        const overlap = await EmploymentContractModel.findOne({
+          where: {
+            companyId, employeeId: current.employeeId, id: { [Op.ne]: id },
+            status: { [Op.in]: ['PENDING_APPROVAL', 'APPROVED', 'ACTIVE', 'SUSPENDED', 'RENEWED'] },
+            startDate: { [Op.lte]: endDate },
+            [Op.or]: [{ endDate: null }, { endDate: { [Op.gte]: startDate } }],
+          },
+          transaction, lock: transaction.LOCK.UPDATE,
+        });
+        if (overlap) throw new ConflictError('An incompatible contract already overlaps the renewal period.');
+        const renewed = aggregate.transition('RENEWED');
+        const suffix = `-R${renewed.version}`;
+        const number = ContractNumber.create(typeof payload.contractNumber === 'string' ? payload.contractNumber
+          : current.contractNumber.slice(0, 50 - suffix.length) + suffix).value;
+        const successor = {
+          ...current, id: randomUUID(), previousContractId: id,
+          contractNumber: number, status: 'ACTIVE' as const, startDate, endDate,
+          version: renewed.version, legalRuleVersionId: type.legalRuleVersionId,
+        };
+        const row = await EmploymentContractModel.create(successor, { transaction });
+        await predecessor.update({ status: renewed.status, version: renewed.version }, { transaction });
+        const links = { previousContractId: id, successorContractId: successor.id };
+        await this.record(transaction, companyId, id, 'RENEWAL', actorUserId, {
+          ...links, newEndDate: endDate, reason: payload.reason, snapshot: renewed,
+        });
+        await this.record(transaction, companyId, successor.id, 'CREATED', actorUserId, { ...links, snapshot: successor });
+        await ContractOutboxModel.create({
+          companyId, aggregateId: id, eventType: typeToEvent.RENEWAL,
+          payload: { contractId: id, employeeId: current.employeeId, ...links, newEndDate: endDate },
+          occurredAt: new Date(), publishedAt: null,
+        }, { transaction });
+        return mapContract(row);
+      });
+    } catch (error) {
+      if (error instanceof UniqueConstraintError) throw new ConflictError('Contract number or renewal successor already exists.');
+      throw error;
+    }
   }
 
   async records(companyId: number, id: string, type?: string): Promise<ContractRecord[]> {
@@ -485,103 +584,64 @@ export class SequelizeContractRepository implements ContractRepository {
     );
   }
 
-  async generateExpirationAlerts(companyId: number, asOfDate: string): Promise<number> {
-    return withTenant(companyId, async (transaction) => {
-      let generated = 0;
-      const thresholds = [30, 15, 7] as const;
-      for (const days of thresholds) {
-        const target = new Date(`${asOfDate}T00:00:00.000Z`);
-        target.setUTCDate(target.getUTCDate() + days);
-        const targetDate = target.toISOString().slice(0, 10);
-        const expiring = await EmploymentContractModel.findAll({
-          where: { companyId, status: 'ACTIVE', endDate: targetDate },
-          transaction,
-        });
-        for (const contract of expiring) {
-          const alertType = `${days}_DAYS`;
-          const [alert, created] = await ContractAlertModel.findOrCreate({
-            where: { companyId, contractId: contract.id, alertType },
-            defaults: {
-              companyId,
-              contractId: contract.id,
-              alertType,
-              scheduledAt: new Date(`${asOfDate}T00:00:00.000Z`),
-              sentAt: null,
-            },
-            transaction,
-          });
-          if (!created) continue;
-          generated += 1;
-          await ContractOutboxModel.create(
-            {
-              companyId,
-              aggregateId: contract.id,
-              eventType: 'contracts.expiring_soon',
-              payload: {
-                contractId: contract.id,
-                employeeId: contract.employeeId,
-                contractNumber: contract.contractNumber,
-                endDate: targetDate,
-                daysRemaining: days,
-                alertId: alert.id,
-              },
-              occurredAt: new Date(),
-              publishedAt: null,
-            },
-            { transaction },
-          );
-        }
-      }
-      return generated;
+  getExpirationWindows(companyId: number): Promise<number[]> {
+    return withTenant(companyId, transaction => this.expirationWindows(companyId, transaction));
+  }
+
+  setExpirationWindows(companyId: number, windows: number[]): Promise<number[]> {
+    const sorted = validateExpirationWindows(windows);
+    return withTenant(companyId, async transaction => {
+      const company = await CompanyModel.findByPk(companyId, {
+        attributes: ['id', 'settings'], transaction, lock: transaction.LOCK.UPDATE,
+      });
+      if (!company) throw new NotFoundError('Company');
+      await company.update({ settings: { ...company.settings, contractExpirationWindows: sorted } }, { transaction });
+      return sorted;
     });
   }
 
-  async expireEndedContracts(companyId: number, asOfDate: string): Promise<number> {
-    return withTenant(companyId, async (transaction) => {
-      const ended = await EmploymentContractModel.findAll({
+  private async expirationWindows(companyId: number, transaction: Transaction): Promise<number[]> {
+    const company = await CompanyModel.findByPk(companyId, { attributes: ['settings'], transaction });
+    if (!company) throw new NotFoundError('Company');
+    const configured = company.settings?.contractExpirationWindows;
+    return validateExpirationWindows(Array.isArray(configured) ? configured : DEFAULT_EXPIRATION_WINDOWS);
+  }
+
+  async generateExpirationAlerts(companyId: number, asOfDate: string): Promise<number> {
+    validateReferenceDate(asOfDate);
+    return withTenant(companyId, async transaction => {
+      let generated = 0;
+      const windows = await this.expirationWindows(companyId, transaction);
+      const contracts = await EmploymentContractModel.findAll({
         where: {
-          companyId,
-          status: { [Op.in]: ['ACTIVE', 'SUSPENDED'] },
-          endDate: { [Op.lt]: asOfDate },
+          companyId, status: 'ACTIVE', startDate: { [Op.lte]: asOfDate },
+          endDate: { [Op.between]: [asOfDate, addCivilDays(asOfDate, windows[windows.length - 1])] },
         },
-        transaction,
-        lock: transaction.LOCK.UPDATE,
+        order: [['id', 'ASC']],
+        transaction, lock: transaction.LOCK.UPDATE,
       });
-      for (const row of ended) {
-        const snapshot = {
-          ...mapContract(row),
-          status: 'EXPIRED' as const,
-          version: row.version + 1,
-        };
-        const now = new Date();
-        await row.update(
-          { status: 'EXPIRED', version: snapshot.version, updatedAt: now },
-          { transaction },
-        );
-        await ContractRecordModel.create(
-          {
-            companyId,
-            contractId: row.id,
-            type: 'EXPIRED',
-            actorUserId: null,
-            payload: { snapshot },
-            createdAt: now,
+      for (const contract of contracts) {
+        const endDate = contract.endDate!;
+        const daysRemaining = remainingCivilDays(asOfDate, endDate);
+        const window = windows.find(days => daysRemaining <= days)!;
+        const alertType = String(window) + '_DAYS';
+        const [alert, created] = await ContractAlertModel.findOrCreate({
+          where: { companyId, contractId: contract.id, alertType },
+          defaults: { companyId, contractId: contract.id, alertType, scheduledAt: new Date(), sentAt: null },
+          transaction,
+        });
+        if (!created) continue;
+        generated++;
+        await ContractOutboxModel.create({
+          companyId, aggregateId: contract.id, eventType: 'contracts.expiring_soon',
+          payload: {
+            contractId: contract.id, employeeId: contract.employeeId, contractNumber: contract.contractNumber,
+            endDate, daysRemaining, alertWindow: window, alertId: alert.id,
           },
-          { transaction },
-        );
-        await ContractOutboxModel.create(
-          {
-            companyId,
-            aggregateId: row.id,
-            eventType: 'contracts.expired',
-            payload: { contractId: row.id, employeeId: row.employeeId, endDate: row.endDate },
-            occurredAt: now,
-            publishedAt: null,
-          },
-          { transaction },
-        );
+          occurredAt: new Date(), publishedAt: null,
+        }, { transaction });
       }
-      return ended.length;
+      return generated;
     });
   }
 

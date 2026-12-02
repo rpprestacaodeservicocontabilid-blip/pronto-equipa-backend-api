@@ -33,6 +33,7 @@ export class GetCompanyContextUseCase {
       company: primitives,
       membership: {
         roleId: membership?.roleId ?? null,
+        roleName: membership?.roleName ?? null,
         status: membership?.memberStatus ?? 'REMOVED',
       },
       permissions,

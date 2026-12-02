@@ -7,6 +7,7 @@ import { AuditRecorderPort } from '../audit/application/ports/audit-recorder.por
 import { ReportsApplicationService } from './application/use-cases/reports-application.service';
 import { ReportsController } from './presentation/controllers/reports.controller';
 import { createReportsRoutes } from './presentation/routes/reports.routes';
+import { createWorkspaceReportRoutes } from './presentation/routes/workspace-report.routes';
 export interface ReportsModuleOptions {
   requirePermission: (permission: string) => RequestHandler;
   audit: AuditRecorderPort;
@@ -20,5 +21,7 @@ export function createReportsModule(options: ReportsModuleOptions) {
     new SequelizeMembershipReader(),
   );
   const controller = new ReportsController(service);
-  return { routes: createReportsRoutes(controller, service, options.requirePermission) };
+  const routes = createReportsRoutes(controller, service, options.requirePermission);
+  routes.use(createWorkspaceReportRoutes(options));
+  return { routes };
 }

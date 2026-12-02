@@ -224,13 +224,23 @@ describe('Contracts module', () => {
   });
 
   it('versions renewals, prevents excess renewal and isolates contract lookups', async () => {
+    const duplicate = await request(app)
+      .post(`/api/v1/contracts/${contractId}/renewals`)
+      .set(...auth(creator))
+      .set(...tenant(companyId))
+      .send({ expectedVersion: 4, contractNumber: 'CON-001', newEndDate: '2031-01-01', reason: 'Duplicado' });
+    expect(duplicate.status).toBe(409);
+    await expect(EmploymentContractModel.findByPk(contractId)).resolves.toMatchObject({ status: 'ACTIVE', version: 4 });
     const renewed = await request(app)
       .post(`/api/v1/contracts/${contractId}/renewals`)
       .set(...auth(creator))
       .set(...tenant(companyId))
       .send({ expectedVersion: 4, newEndDate: '2031-01-01', reason: 'Renovação aprovada' });
     expect(renewed.status).toBe(201);
-    expect(renewed.body.data.endDate).toBe('2031-01-01');
+    expect(renewed.body.data).toMatchObject({
+      previousContractId: contractId, startDate: '2030-01-02', endDate: '2031-01-01', version: 5,
+    });
+    expect(renewed.body.data.id).not.toBe(contractId);
 
     const deniedRenewal = await request(app)
       .post(`/api/v1/contracts/${contractId}/renewals`)
@@ -260,28 +270,34 @@ describe('Contracts module', () => {
 
     const row = await EmploymentContractModel.findByPk(contractId);
     expect(row?.version).toBe(5);
+    expect(row?.status).toBe('RENEWED');
+    expect(row?.endDate).toBe('2030-01-01');
     const records = await ContractRecordModel.findAll({ where: { companyId, contractId } });
     expect(records.map((record) => record.type)).toContain('RENEWAL');
 
-    await EmploymentContractModel.update(
-      { endDate: '2026-01-31' },
-      { where: { companyId, id: contractId } },
-    );
+  });
+
+  it('uses civil-day windows and keeps overdue contracts in force for compliance review', async () => {
+    const id = randomUUID();
+    await EmploymentContractModel.create({
+      id, companyId, employeeId, contractNumber: 'CON-ALERT', typeCode: 'FIXED',
+      legalRuleVersionId: null, status: 'ACTIVE', startDate: '2025-12-31', endDate: '2026-01-31',
+      currency: 'AOA', salaryAmount: null, terms: {}, version: 1,
+    });
     const repository = new SequelizeContractRepository();
+    await expect(repository.setExpirationWindows(companyId, [30, 7, 15])).resolves.toEqual([7, 15, 30]);
     await expect(repository.generateExpirationAlerts(companyId, '2026-01-01')).resolves.toBe(1);
     await expect(repository.generateExpirationAlerts(companyId, '2026-01-01')).resolves.toBe(0);
-    const alerts = await ContractAlertModel.findAll({ where: { companyId, contractId } });
+    const alerts = await ContractAlertModel.findAll({ where: { companyId, contractId: id } });
     expect(alerts).toHaveLength(1);
     expect(alerts[0].alertType).toBe('30_DAYS');
 
-    await expect(repository.expireEndedContracts(companyId, '2026-02-01')).resolves.toBe(1);
-    await expect(repository.expireEndedContracts(companyId, '2026-02-01')).resolves.toBe(0);
-    await expect(EmploymentContractModel.findByPk(contractId)).resolves.toMatchObject({
-      status: 'EXPIRED',
+    const query = { asOfDate: '2026-02-01', page: 1, limit: 20 };
+    await expect(repository.generateExpirationAlerts(companyId, query.asOfDate)).resolves.toBe(0);
+    await expect(repository.list(companyId, { ...query, expiration: 'upcoming' })).resolves.toMatchObject({ data: [] });
+    await expect(repository.list(companyId, { ...query, expiration: 'compliance' })).resolves.toMatchObject({
+      data: [{ id, status: 'ACTIVE', daysRemaining: -1, alertWindow: null }],
     });
-    const expiryEvents = await ContractOutboxModel.findAll({
-      where: { companyId, aggregateId: contractId, eventType: 'contracts.expired' },
-    });
-    expect(expiryEvents).toHaveLength(1);
+    await expect(EmploymentContractModel.findByPk(id)).resolves.toMatchObject({ status: 'ACTIVE', version: 1 });
   });
 });

@@ -49,17 +49,19 @@ export const RESERVED_LEAVE_STATUSES: readonly LeaveStatus[] = [
   'INTERRUPTED',
 ];
 
-/**
- * Estados que bloqueiam a criação de novos pedidos sobrepostos
- * para o mesmo trabalhador (RN-017).
- */
-export const BLOCKING_LEAVE_STATUSES: readonly LeaveStatus[] = [
-  'PENDING_APPROVAL',
+/** Estados que preservam a aprovação para efeitos de calendário e saldo. */
+export const APPROVED_LEAVE_STATUSES: readonly LeaveStatus[] = [
   'APPROVED',
   'IN_PROGRESS',
   'PARTIALLY_COMPLETED',
   'INTERRUPTED',
   'COMPLETED',
+];
+
+/** Pedidos que bloqueiam outro pedido sobreposto do mesmo trabalhador. */
+export const BLOCKING_LEAVE_STATUSES: readonly LeaveStatus[] = [
+  'PENDING_APPROVAL',
+  ...APPROVED_LEAVE_STATUSES,
 ];
 
 /** Estados a partir dos quais o saldo está reservado e por reconciliar. */

@@ -1,8 +1,10 @@
 import { AUDIT_ENGINE_MODELS } from '../../modules/audit/infrastructure/persistence/models/audit-engine.models';
 import type { SyncOptions } from 'sequelize';
 import { PAYROLL_WORKFLOW_MODELS } from '../../modules/payroll/infrastructure/persistence/models/payroll-workflow.models';
+import { RecordedPaymentCommand, RecordedPaymentMovement } from '../../modules/payments/infrastructure/persistence/models/recorded-payment.models';
 import {
   PayrollPeriodModel,
+  PayrollYearModel,
   PayrollRunModel,
   PayrollEmployeeResultModel,
   PayrollInputSnapshotModel,
@@ -67,6 +69,8 @@ import { LeaveRequestPeriodModel } from '../../modules/leave/infrastructure/pers
 import { LeaveApprovalModel } from '../../modules/leave/infrastructure/persistence/models/leave-approval.model';
 import { LeaveInterruptionModel } from '../../modules/leave/infrastructure/persistence/models/leave-interruption.model';
 import { LeaveOutboxModel } from '../../modules/leave/infrastructure/persistence/models/leave-outbox.model';
+import { DocumentModel } from '../../modules/documents/infrastructure/persistence/models/documents.models';
+import { RecurringAllowanceModel } from '../../modules/salary-structure/infrastructure/persistence/models/recurring-allowance.model';
 import { AttendanceRecordModel } from '../../modules/attendance/infrastructure/persistence/models/attendance-record.model';
 import { AttendanceEntityModel } from '../../modules/attendance/infrastructure/persistence/models/attendance-entity.model';
 import { AttendanceOutboxModel } from '../../modules/attendance/infrastructure/persistence/models/attendance-outbox.model';
@@ -152,6 +156,8 @@ export const TEST_MODELS: readonly SyncableModel[] = [
   LeaveApprovalModel,
   LeaveInterruptionModel,
   LeaveOutboxModel,
+  DocumentModel,
+  RecurringAllowanceModel,
   AttendanceRecordModel,
   AttendanceEntityModel,
   AttendanceOutboxModel,
@@ -185,9 +191,12 @@ export const TEST_MODELS: readonly SyncableModel[] = [
   SalarySnapshotModel,
   SalaryOutboxModel,
   PayrollPeriodModel,
+  PayrollYearModel,
   PayrollRunModel,
   PayrollEmployeeResultModel,
   PayrollInputSnapshotModel,
   PayrollOutboxModel,
   ...PAYROLL_WORKFLOW_MODELS,
+  RecordedPaymentMovement,
+  RecordedPaymentCommand,
 ];

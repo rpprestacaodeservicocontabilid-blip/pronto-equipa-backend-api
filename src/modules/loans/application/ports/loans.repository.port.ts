@@ -6,6 +6,7 @@ type ApplicationInput = {
   requestedAmount: string;
   currency: string;
   installmentCount: number;
+  fixedInstallmentAmount?: string | null;
   frequency: Frequency;
   firstDueDate: string;
   annualInterestBps?: number;
@@ -92,6 +93,9 @@ export interface LoansRepositoryPort {
       source: string;
       externalReference: string;
       idempotencyKey: string;
+      installmentId?: string;
+      payrollMonth?: string;
+      reason?: string;
     },
   ): Promise<object>;
   listRepayments(companyId: number, loanId: string): Promise<object>;
@@ -101,6 +105,7 @@ export interface LoansRepositoryPort {
     loanId: string,
     repaymentId: string,
     reversalReference: string,
+    reason: string,
   ): Promise<object>;
   requestDeductions(
     companyId: number,
@@ -148,8 +153,11 @@ export interface LoansRepositoryPort {
     companyId: number,
     actorUserId: number,
     id: string,
-    action: 'SUSPEND' | 'RESUME',
+    action: 'CANCEL' | 'RESUME',
+    reason?: string,
   ): Promise<object>;
+  setInstallmentStatus(companyId: number, actorUserId: number, loanId: string, installmentId: string,
+    input: { action: 'SUSPEND' | 'RESUME'; reason: string }): Promise<object>;
   settleLoan(companyId: number, actorUserId: number, id: string): Promise<object>;
   listPolicies(companyId: number): Promise<object>;
   createPolicy(companyId: number, actorUserId: number, input: PolicyInput): Promise<object>;
@@ -159,6 +167,7 @@ export interface LoansRepositoryPort {
       requestedAmount: string;
       currency: string;
       installmentCount: number;
+      fixedInstallmentAmount?: string | null;
       firstDueDate: string;
       frequency: Frequency;
       loanType?: LoanType;

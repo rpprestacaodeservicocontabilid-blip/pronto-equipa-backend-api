@@ -67,7 +67,8 @@ async function readCompany(companyId: number) {
 export async function listPayslipCompanies(search: string | undefined, page: Page) {
   const matches = search ? where(fn('LOWER', col('name')), { [Op.like]: '%' + search.toLowerCase() + '%' }) : undefined;
   const { count, rows } = await CompanyModel.findAndCountAll({
-    attributes: ['id', 'name'], where: matches, order: [['name', 'ASC'], ['id', 'ASC']],
+    attributes: ['id', 'name'], where: { isDemo: false, ...(matches ? { [Op.and]: [matches] } : {}) },
+    order: [['name', 'ASC'], ['id', 'ASC']],
     limit: page.limit, offset: (page.page - 1) * page.limit,
   });
   return { items: rows.map(row => ({ id: row.id, name: row.name })), total: count, page: page.page, limit: page.limit };
@@ -93,7 +94,7 @@ async function forEachCompany(companyId: number | undefined, read: (company: { i
   let after = 0;
   for (;;) {
     const companies = await CompanyModel.findAll({
-      attributes: ['id', 'name'], where: { id: { [Op.gt]: after } }, order: [['id', 'ASC']], limit: 100,
+      attributes: ['id', 'name'], where: { isDemo: false, id: { [Op.gt]: after } }, order: [['id', 'ASC']], limit: 100,
     });
     for (const company of companies) await read({ id: company.id, name: company.name });
     if (companies.length < 100) return;
