@@ -2,7 +2,7 @@
 
 ARG NODE_IMAGE=node:22-bookworm-slim
 
-FROM maven:3.9-eclipse-temurin-17 AS bai-renderer
+FROM maven:3.10.0-eclipse-temurin-27 AS bai-renderer
 WORKDIR /renderer
 COPY resources/bai/renderer/pom.xml ./
 COPY resources/bai/renderer/src ./src
